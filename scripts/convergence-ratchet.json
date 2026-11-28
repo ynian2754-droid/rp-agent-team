@@ -1,0 +1,44 @@
+{
+  "src/host/communication.mjs": {
+    "parallelDraftReviewLanes": 2,
+    "scopedReview": 6,
+    "simulation": 10,
+    "writerPresentation": 6
+  },
+  "src/host/memory-tools.mjs": {
+    "worldTurn": 2
+  },
+  "src/host/runtime.mjs": {
+    "chooseRecoveryReview": 1,
+    "chronicle": 7,
+    "chronicleSource": 3,
+    "directDraftReview": 2,
+    "packSource": 2,
+    "recoverDraftReview": 1,
+    "requestWorldWithPresentation": 2,
+    "scopedReview": 6,
+    "simulation": 12,
+    "simulationSubmitParameters": 2,
+    "singleGroup": 4,
+    "worldResultFields": 1,
+    "worldStart": 1,
+    "worldSubmit": 1,
+    "worldTurn": 6,
+    "writerPresentation": 2,
+    "writerPresentationReview": 2
+  },
+  "src/host/team-tools.mjs": {
+    "chronicle": 3,
+    "directDraftReview": 2,
+    "isAdjudicationHandoff": 1,
+    "requestWorldWithPresentation": 3,
+    "scopedReview": 3,
+    "simulation": 3,
+    "simulationSubmitParameters": 2,
+    "singleGroup": 2,
+    "worldResultFields": 2,
+    "worldStart": 2,
+    "worldSubmit": 2,
+    "writerPresentationReview": 2
+  }
+}

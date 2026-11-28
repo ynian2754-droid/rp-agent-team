@@ -62,6 +62,23 @@ test('author preview hashes complete source snapshots and never inspects executa
   assert.equal(changedStateCatalog.version, changedStatePreview.sourceVersion)
 })
 
+test('author preview shows committed state snapshots with the runtime ACL and missing path diagnostics', async () => {
+  const ctx = authorContext(() => [{ role: 'user', content: 'Continue' }])
+  const api = createAuthorToolsApi({ ctx, store: { path: join(tmpdir(), 'unused-state-snapshot.json') },
+    readState: async () => ({ values: [{ namespace: 'shared', path: '/board', value: { label: null, private: 'CANARY' },
+      stagedValue: { label: 'not committed' } }] }) })
+  const config = defaultTeamConfig()
+  const agent = config.agents[0]
+  config.state.definitions = [{ namespace: 'shared', path: '/board', type: 'object' }]
+  agent.statePermissions = [{ namespace: 'shared', path: '/board', access: 'read' },
+    { namespace: 'shared', path: '/board/private', access: 'none' }]
+  agent.context.sources = ['/board', '/board/private', '/board/missing', '/undeclared']
+    .map(path => ({ type: 'state_snapshot', namespace: 'shared', path }))
+  const preview = (await api.previewConfig({ conversationId: 'conversation-1', config })).members[0]
+  assert.deepEqual(preview.context.state_snapshot, [{ namespace: 'shared', path: '/board', value: { label: null } }])
+  assert.deepEqual(preview.missingSelections.map(item => item.path), ['/board/private', '/board/missing', '/undeclared'])
+})
+
 test('a preview whose committed state belongs to another anchor still matches the catalog version', async () => {
   const ctx = authorContext(() => [{ role: 'user', content: 'First turn' }, { role: 'assistant', content: 'Reply' }, { role: 'user', content: 'Continue' }])
   const api = createAuthorToolsApi({

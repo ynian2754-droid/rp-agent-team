@@ -50,3 +50,29 @@ test('local delivery rejects a missing body and never claims it as model output'
     })) {}
   }, /one non-empty assistant body/u)
 })
+
+test('a released body reaches the reader before the turn settles, and the stream finishes with the turn', async () => {
+  let settle
+  const order = []
+  const adapter = createTeamDeliveryAdapter((_options, release) => {
+    release('The writer is done.')
+    return new Promise(resolve => { settle = resolve })
+  })
+  const stream = adapter.stream({ provider: TEAM_DELIVERY_PROVIDER, model: TEAM_DELIVERY_MODEL })
+  order.push(await stream.next())
+  const finishing = stream.next().then(chunk => order.push(chunk))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(order.length, 1, 'the stream stays open while background members work')
+  settle('The writer is done.')
+  await finishing
+  assert.deepEqual(order.map(chunk => chunk.value), [
+    { type: 'text-delta', index: 0, text: 'The writer is done.' },
+    { type: 'finish', reason: { kind: 'stop' } }
+  ])
+})
+
+test('a failure or a changed body after release fails the stream instead of finishing it', async () => {
+  const drain = async adapter => { for await (const _chunk of adapter.stream({ provider: TEAM_DELIVERY_PROVIDER, model: TEAM_DELIVERY_MODEL })) {} }
+  await assert.rejects(drain(createTeamDeliveryAdapter(async (_options, release) => { release('Shown.'); throw new Error('a member failed') })), /a member failed/u)
+  await assert.rejects(drain(createTeamDeliveryAdapter(async (_options, release) => { release('Shown.'); return 'Different.' })), /changed its body/u)
+})

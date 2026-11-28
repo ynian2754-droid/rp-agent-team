@@ -15,7 +15,9 @@ export async function validateAgentModelRoutes(config, llm) {
   }
 }
 
-export async function resolveAgentModel(agent, inherited, llm) {
+// An inherited model is whichever one the user picked for the conversation. A preset effort it does not offer is
+// dropped and reported through onIgnored; an effort on a model the author named is still a configuration error.
+export async function resolveAgentModel(agent, inherited, llm, onIgnored) {
   const inherit = agent.modelRef === 'inherit'
   const route = inherit ? inherited : { ...agent.modelRef }
   if (!route?.provider || !route?.model) throw teamError('RP_TEAM_MODEL_REQUIRED', `No model route is available for ${agent.name}`)
@@ -23,7 +25,10 @@ export async function resolveAgentModel(agent, inherited, llm) {
   if (agent.parameters.reasoningEffort !== undefined || agent.compaction.autoCompactTokenLimit !== undefined) {
     const info = await llm.resolveModelInfo(model.provider, model.model)
     if (agent.parameters.reasoningEffort !== undefined && !info.reasoning?.efforts?.some(item => item.id === agent.parameters.reasoningEffort)) {
-      throw teamError('RP_TEAM_UNSUPPORTED_MODEL_PARAMETER', `${agent.name} reasoning effort is unsupported by ${model.provider}/${model.model}`)
+      if (!inherit) throw teamError('RP_TEAM_UNSUPPORTED_MODEL_PARAMETER', `${agent.name} reasoning effort is unsupported by ${model.provider}/${model.model}`)
+      onIgnored?.({ parameter: 'reasoningEffort', value: agent.parameters.reasoningEffort, provider: model.provider, model: model.model })
+      if (inherited.reasoningEffort === undefined) delete model.reasoningEffort
+      else model.reasoningEffort = inherited.reasoningEffort
     }
     if (agent.compaction.autoCompactTokenLimit !== undefined && (!info.context?.contextWindow || agent.compaction.autoCompactTokenLimit > info.context.contextWindow)) {
       throw teamError('RP_TEAM_INVALID_COMPACTION', `${agent.name} compaction threshold exceeds the model context window`)

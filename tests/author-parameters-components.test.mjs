@@ -49,6 +49,28 @@ test('component export/import remaps author agent/state references, memory ports
   assert.ok(imported.config.state.definitions.some(definition => definition.namespace === 'shared' && definition.path === '/imported-memory'))
 })
 
+test('component import remaps state snapshot paths along with their read permissions', () => {
+  const source = defaultTeamConfig()
+  const agent = source.agents[0]
+  const privateNamespace = `private:${agent.id}`
+  source.state.definitions = [{ namespace: 'shared', path: '/board', type: 'object', default: { note: 'Shared' } },
+    { namespace: privateNamespace, path: '/own', type: 'object', default: { note: 'Private' } }]
+  agent.statePermissions = [{ namespace: 'shared', path: '/board', access: 'read' },
+    { namespace: privateNamespace, path: '/own', access: 'read' }]
+  agent.context.sources = [{ type: 'state_snapshot', namespace: 'shared', path: '/board/note' },
+    { type: 'state_snapshot', namespace: privateNamespace, path: '/own/note' }]
+  const component = exportComponent(source, [agent.id], 'Reader')
+  assert.equal(component.dependencies.minimumPluginVersion, '0.9.2')
+  const port = component.ports.find(item => item.kind === 'state')
+  const peerPort = component.ports.find(item => item.kind === 'agent')
+  const imported = prepareComponentImport({ config: defaultTeamConfig(), component, importId: 'reader',
+    bindings: { agents: { [peerPort.id]: 'agent-2' }, states: { [port.id]: { namespace: 'shared', path: '/imported' } } } })
+  const added = imported.config.agents.at(-1)
+  assert.deepEqual(added.context.sources, [{ type: 'state_snapshot', namespace: 'shared', path: '/imported/note' },
+    { type: 'state_snapshot', namespace: `private:${added.id}`, path: '/own/note' }])
+  assert.ok(added.statePermissions.some(rule => rule.namespace === 'shared' && rule.path === '/imported' && rule.access === 'read'))
+})
+
 test('unbound component references stay unresolved and block a draft', () => {
   const source = defaultTeamConfig()
   source.state.definitions = [{ namespace: 'shared', path: '/memory', type: 'array', default: [] }]

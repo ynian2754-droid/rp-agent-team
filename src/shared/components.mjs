@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto'
-import { normalizeTeamConfig, teamError, usesChronicleProvenance, usesFastHandoffs, usesHandoffReferences, usesLivedHistoryFocusedHandoffs, usesLivedHistoryGroundRefs, usesLivedHistoryIndependentReview, usesLivedHistoryParallelReview, usesLivedHistoryPreparedPublication, usesLivedHistoryRefChoices, usesLivedHistoryTypedTurns, usesLivedHistoryTurnTools, usesOrderedMemoryAppend, usesParallelHandoffs, usesPreparedLivedHistory, usesTerminalHandoffs } from './schema.mjs'
-import { usesParameterInsertions, usesParameterStructure } from './author-parameters.mjs'
+import { collaborationMinimumVersion, normalizeTeamConfig, portableExtensions, teamError, usesExtensionDeclaration } from './schema.mjs'
 
 const AGENT_PORT = '@rp-team-agent-port:'
 const STATE_PORT = '@rp-team-state-port:'
@@ -14,6 +13,10 @@ export function exportComponent(config, agentIds, name) {
   const unknown = [...requested].filter(id => !normalized.agents.some(agent => agent.id === id))
   if (unknown.length) throw teamError('RP_TEAM_AGENT_NOT_FOUND', `Unknown component agents: ${unknown.join(', ')}`)
   if (!selected.length) throw teamError('RP_TEAM_INVALID_REQUEST', 'A component must include at least one agent')
+  const scopedMember = selected.find(agent => agent.context.sources.some(source => source.type === 'scoped_records'))
+  if (scopedMember) {
+    throw teamError('RP_TEAM_COMPONENT_INVALID', `Export the full team preset to include the knowledge scopes used by ${scopedMember.id}`)
+  }
   const localIds = new Map(selected.map((agent, index) => [agent.id, `component-agent-${index + 1}`]))
   const ports = new Map()
   const sourceBindings = []
@@ -99,6 +102,10 @@ export function exportComponent(config, agentIds, name) {
       if (sourceSelection.agentIds) {
         sourceSelection.agentIds = sourceSelection.agentIds.map(id => makeAgentRef(id, `context.sources[${index}].agentIds`))
       }
+      if (sourceSelection.type === 'state_snapshot') {
+        Object.assign(sourceSelection, stateReference(sourceSelection.namespace, sourceSelection.path,
+          `context.sources[${index}].path`, source.id))
+      }
       if (sourceSelection.selector && ['hidden_state', 'long_memory', 'scene_state'].includes(sourceSelection.type)) {
         const statePath = sourceSelection.type === 'scene_state'
           ? appendPointer('/variables/scene', sourceSelection.selector)
@@ -149,6 +156,16 @@ export function exportComponent(config, agentIds, name) {
     ...stateReference(collection.namespace, collection.path, `memory collection ${collection.id}`, 'team')
   }))
 
+  const componentExtensions = usesExtensionDeclaration({ agents: selected }) && portableExtensions(Object.fromEntries(
+    Object.entries(normalized.extensions ?? {}).map(([id, declaration]) => {
+      const { namespace, paths } = declaration
+      const used = Object.entries(paths).filter(([, path]) =>
+        privateDefinitionKeys.has(definitionKey({ namespace, path })) ||
+        [...ports.values()].some(port => port.kind === 'state' && port.namespace === namespace && port.path === path))
+      return [id, { ...structuredClone(declaration), paths: Object.fromEntries(used.map(([key, path]) =>
+        [key, stateReference(namespace, path, `extension ${id} ${key}`, 'team')])) }]
+    })))
+
   const stateDefinitions = normalized.state.definitions.filter(definition => privateDefinitionKeys.has(definitionKey(definition)))
     .map(definition => ({
       ...structuredClone(definition),
@@ -176,10 +193,13 @@ export function exportComponent(config, agentIds, name) {
     return references
   })
 
+  const portDefinitions = [...ports.values()].flatMap(port => port.definition ? [port.definition] : [])
+  const minimumPluginVersion = collaborationMinimumVersion({ agents: selected, extensions: componentExtensions || undefined,
+    state: { definitions: [...stateDefinitions, ...portDefinitions] } }, componentParameters)
   const component = {
     format: 'rp-team-component-v1',
     name: requiredText(name, 'component name'),
-    dependencies: { minimumPluginVersion: usesParameterStructure(componentParameters) ? '0.7.19' : usesLivedHistoryParallelReview({ agents: selected }) ? '0.7.18' : usesLivedHistoryIndependentReview({ agents: selected }) ? '0.7.17' : usesLivedHistoryRefChoices({ agents: selected }) ? '0.7.16' : usesLivedHistoryPreparedPublication({ agents: selected }) ? '0.7.15' : usesLivedHistoryTypedTurns({ agents: selected }) ? '0.7.14' : usesLivedHistoryFocusedHandoffs({ agents: selected }) ? '0.7.13' : usesLivedHistoryGroundRefs({ agents: selected }) ? '0.7.12' : usesLivedHistoryTurnTools({ agents: selected }) ? '0.7.11' : usesOrderedMemoryAppend({ agents: selected }) ? '0.7.10' : usesChronicleProvenance({ agents: selected }) ? '0.7.9' : usesPreparedLivedHistory({ agents: selected }) ? '0.7.8' : usesFastHandoffs({ agents: selected }) ? '0.7.7' : usesParallelHandoffs({ agents: selected }) ? '0.7.6' : usesTerminalHandoffs({ agents: selected }) ? '0.7.5' : usesHandoffReferences({ agents: selected }) ? '0.7.4' : usesParameterInsertions(componentParameters) ? '0.7.0' : requires040(normalized) ? '0.4.0' : '0.3.0' },
+    dependencies: { minimumPluginVersion: minimumPluginVersion ?? (requires040(normalized) ? '0.4.0' : '0.3.0') },
     agents: componentAgents,
     state: { definitions: stateDefinitions },
     publisher: { portId: publisherPortId, suggestedAgentRef: outputRef },
@@ -189,6 +209,7 @@ export function exportComponent(config, agentIds, name) {
   }
   if (componentParameters.length) component.authorParameters = componentParameters
   if (componentMemory?.length) component.memory = { collections: componentMemory }
+  if (componentExtensions && Object.keys(componentExtensions).length) component.extensions = componentExtensions
   return component
 }
 
@@ -359,6 +380,10 @@ export function prepareComponentImport({ config, component, importId, bindings =
       return [{ ...permission, ...ref }]
     })
     agent.context.sources = agent.context.sources.flatMap((sourceSelection, index) => {
+      if (sourceSelection.type === 'state_snapshot') {
+        const ref = mapStateRef(sourceSelection.namespace, sourceSelection.path, `${localId}.context.sources[${index}].path`)
+        return ref ? [{ ...sourceSelection, ...ref }] : []
+      }
       let result = structuredClone(sourceSelection)
       if (sourceSelection.agentIds) {
         result.agentIds = sourceSelection.agentIds.flatMap((ref, refIndex) => {
@@ -447,6 +472,25 @@ export function prepareComponentImport({ config, component, importId, bindings =
     }
   }
 
+  const importedExtensions = new Map(Object.entries(target.extensions ?? {}))
+  for (const [id, declaration] of Object.entries(portable.extensions ?? {})) {
+    const mapped = Object.entries(declaration.paths).flatMap(([key, ref]) => {
+      const targetRef = mapStateRef(ref.namespace, ref.path, `extensions.${id}.paths.${key}`)
+      return targetRef ? [[key, targetRef]] : []
+    })
+    const namespace = mapped[0]?.[1].namespace ?? declaration.namespace
+    const existing = importedExtensions.get(id)
+    const { paths, ...settings } = declaration
+    const actualSettings = { ...settings, namespace }
+    const mappedPaths = Object.fromEntries(mapped.map(([key, ref]) => [key, ref.path]))
+    const sameNamespace = mapped.every(([, ref]) => ref.namespace === namespace)
+    const sameSettings = !existing || Object.entries(actualSettings).every(([key, value]) => stableJson(existing[key]) === stableJson(value))
+    const samePaths = !existing || Object.entries(mappedPaths).every(([key, path]) => !Object.hasOwn(existing.paths, key) || existing.paths[key] === path)
+    if (!sameNamespace || !sameSettings || !samePaths) {
+      conflicts.push({ kind: 'extension-declaration', severity: 'error', extensionId: id, message: `Imported extension ${id} conflicts with destination settings or state bindings` })
+    } else importedExtensions.set(id, { ...actualSettings, paths: { ...existing?.paths, ...mappedPaths } })
+  }
+
   const stateDefinitions = portable.state.definitions.map(definition => ({
     ...structuredClone(definition),
     namespace: `private:${agentIdMap[definition.namespace.slice('private:'.length)]}`
@@ -471,6 +515,7 @@ export function prepareComponentImport({ config, component, importId, bindings =
     ...target,
     agents: [...target.agents, ...importedAgents],
     state: { definitions: [...stateDefinitionsByKey.values()] },
+    ...(importedExtensions.size ? { extensions: Object.fromEntries(importedExtensions) } : {}),
     ...(importedParameters.length ? { authorParameters: [...(target.authorParameters ?? []), ...importedParameters] } : {}),
     ...(importedMemory.length ? { memory: { collections: [...(target.memory?.collections ?? []), ...importedMemory] } } : {})
   }
@@ -525,6 +570,15 @@ function validateComponent(component) {
   }
   if (component.memory !== undefined && (!isRecord(component.memory) || !Array.isArray(component.memory.collections))) {
     throw teamError('RP_TEAM_COMPONENT_INVALID', 'Component memory must contain a collections array')
+  }
+  if (component.extensions !== undefined) {
+    if (!isRecord(component.extensions)) throw teamError('RP_TEAM_COMPONENT_INVALID', 'Component extensions must be an object')
+    for (const [id, declaration] of Object.entries(component.extensions)) {
+      if (!isRecord(declaration) || typeof declaration.namespace !== 'string' || !isRecord(declaration.paths) ||
+        Object.values(declaration.paths).some(ref => !isRecord(ref) || typeof ref.namespace !== 'string' || typeof ref.path !== 'string')) {
+        throw teamError('RP_TEAM_COMPONENT_INVALID', `Component extension ${id} requires valid namespace and state references`)
+      }
+    }
   }
   const ids = new Set()
   for (const port of component.ports) {

@@ -182,7 +182,7 @@ function pruneInactiveMembers(config, inactive) {
     if (communication.handoffs) communication.handoffs = communication.handoffs.filter(handoff => active(handoff.to))
     agent.execution.after = agent.execution.after.filter(active)
     agent.statePermissions = agent.statePermissions.filter(rule => hasNamespace(rule.namespace))
-    agent.context.sources = agent.context.sources.map(source => source.agentIds
+    agent.context.sources = agent.context.sources.filter(source => hasNamespace(source.namespace)).map(source => source.agentIds
       ? { ...source, agentIds: source.agentIds.filter(active) }
       : source)
     agent.triggers = agent.triggers.flatMap(trigger => {
@@ -194,6 +194,17 @@ function pruneInactiveMembers(config, inactive) {
   }
   config.state.definitions = config.state.definitions.filter(definition => hasNamespace(definition.namespace))
   if (config.memory) config.memory.collections = config.memory.collections.filter(collection => hasNamespace(collection.namespace))
+  if (config.presentation && !config.memory?.collections.some(collection => collection.id === config.presentation.collection)) {
+    delete config.presentation
+  }
+  if (config.knowledge) {
+    const collections = new Set(config.memory?.collections.map(collection => collection.id))
+    config.knowledge.scopes = config.knowledge.scopes.filter(scope => collections.has(scope.collection))
+    const scopes = new Set(config.knowledge.scopes.map(scope => scope.id))
+    for (const agent of config.agents) {
+      agent.context.sources = agent.context.sources.filter(source => source.type !== 'scoped_records' || scopes.has(source.scope))
+    }
+  }
 }
 
 function normalizeStructure(value, agentIds, label) {

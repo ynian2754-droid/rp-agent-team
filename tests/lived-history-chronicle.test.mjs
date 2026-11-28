@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { chronicleTargets, createChronicleSource } from '../src/host/lived-history-chronicle.mjs'
+import { chronicleTargets, createChronicleSource } from '../src/host/extensions/lived-history/lived-history-chronicle.mjs'
 import { registerMemoryTools } from '../src/host/memory-tools.mjs'
 import { StateStore } from '../src/host/state-store.mjs'
 import { defaultTeamConfig } from '../src/shared/schema.mjs'
@@ -130,13 +130,52 @@ test('provenance chronicle detects both original replay errors and only transcri
   assert.throws(() => batch({ state: { storyNotes: { clocks_near: [{ what: '关门' }] } }, events: [proposed] }),
     error => error.code === 'RP_TEAM_CHRONICLE_INVALID' && error.message.includes('clocks_near') && error.message.includes('events[0]'))
   const mislabeled = { ...proposed, record: { ...record, source: '正文' } }
-  assert.throws(() => batch({ state: {}, events: [mislabeled] }), /exact passage from its published assistant text/)
+  assert.throws(() => batch({ state: {}, events: [mislabeled] }), /events\[0\]\.quote is not an exact passage of published-1: its opening “现在就回答我”/u)
   assert.equal(observe(eventPath).length, 4)
   const published = { ...mislabeled, quote: '她说会回来。' }
   assert.equal(batch({ state: { storyNotes: { clocks_near: ['关门'] } }, events: [published] }).length, 2)
   assert.equal(observe(eventPath).at(-1).content, published.quote)
   assert.equal(observe(eventPath).at(-1).shown, '已呈现')
   assert.throws(() => batch({ state: {}, events: [published] }), /already in the event ledger/)
+})
+
+test('a transcript quote refusal names its cause: which source, a missing sourceId, or where the quote departs', t => {
+  const { source, batch } = fixture(t)
+  source.publishedSources = [
+    { id: 'published-1', text: '她说会回来。窗外的雨停了。' },
+    { id: 'published-2', text: '她摸出一支圆珠笔，搁到纸边上，笔尖朝里。\n\n「你那支要是没水，用这个。」' }
+  ]
+  const record = { source: '正文', storyTime: '当晚', people: [], perceivers: [], weight: '寻常' }
+  const add = fields => ({ op: 'add', record, ...fields })
+  const refusal = events => {
+    try { batch({ state: {}, events }) } catch (error) {
+      assert.equal(error.code, 'RP_TEAM_CHRONICLE_INVALID')
+      return error.message
+    }
+    assert.fail('the batch was accepted')
+  }
+  const advice = '. Copy the passage character for character, or quote a shorter passage that stops before the difference'
+  const inexact = '搁到纸边上，笔尖朝内。\n\n「你那支要是没水，用这个。」'
+  const departs = 'it matches up to “搁到纸边上，笔尖朝”, then the quote has “内。\\n\\n「你” where the source has “里。\\n\\n「你”'
+
+  // Test Q, first submission: one character changed in a quote spanning two paragraphs.
+  assert.equal(refusal([add({ sourceId: 'published-2', quote: inexact })]),
+    `events[0].quote is not an exact passage of published-2: ${departs}${advice}`)
+  // Test Q, second submission: the quotes were fixed and every sourceId was deleted.
+  assert.equal(refusal([add({ quote: '她说会回来。' }), add({ quote: '「你那支要是没水，用这个。」' })]),
+    'events[0].quote is in published-1, so its sourceId must be published-1; events[1].quote is in published-2, so its sourceId must be published-2')
+  assert.equal(refusal([add({ sourceId: 'published-1', quote: '「你那支要是没水，用这个。」' })]),
+    'events[0].quote is in published-2, so its sourceId must be published-2')
+  // Both wrong: the id list, then where the quote departs from the passage it is nearest to.
+  assert.equal(refusal([add({ quote: inexact })]),
+    `events[0].sourceId must name the published passage it quotes, one of published-1, published-2; events[0].quote is not an exact passage of published-2: ${departs}${advice}`)
+  assert.equal(refusal([add({ sourceId: 'published-9', quote: '无关的一句话' })]),
+    'events[0].sourceId must name the published passage it quotes, one of published-1, published-2')
+  assert.equal(refusal([add({ sourceId: 'published-1', quote: '她说会回来。窗外的雨停了。屋里很静。' })]),
+    `events[0].quote is not an exact passage of published-1: it matches up to “…说会回来。窗外的雨停了。”, then the quote goes on with “屋里很静。” but the source ends there${advice}`)
+  assert.equal(refusal([add({ sourceId: 'published-1', quote: ' ' })]),
+    'events[0] must cite sourceId and quote an exact passage from its published assistant text')
+  assert.equal(batch({ state: {}, events: [add({ sourceId: 'published-2', quote: inexact.replace('内', '里') })] }).length, 1)
 })
 
 for (const chronicleFirst of [true, false]) {
@@ -193,3 +232,16 @@ for (const chronicleFirst of [true, false]) {
     ])
   })
 }
+
+test('a provenance chronicle may point because at an event of the same batch and may carry shown, which the host replaces', t => {
+  const { source, batch, observe } = fixture(t)
+  source.publishedSources = [{ id: 'published-1', text: '她说会回来。窗外的雨停了。' }]
+  const record = { source: '正文', storyTime: '当晚', people: [], perceivers: [], weight: '寻常' }
+  batch({ state: {}, events: [
+    { op: 'add', key: '新事1', sourceId: 'published-1', quote: '她说会回来。', record: { ...record, shown: '待呈现' } },
+    { op: 'add', sourceId: 'published-1', quote: '窗外的雨停了。', record: { ...record, because: ['e1', { $event: '新事1' }] } }
+  ] })
+  const [first, second] = observe(eventPath).slice(-2)
+  assert.equal(first.shown, '已呈现')
+  assert.deepEqual(second.because, ['e1', first.id])
+})

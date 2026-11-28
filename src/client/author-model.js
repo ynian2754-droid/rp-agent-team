@@ -1,4 +1,6 @@
 import { statePath } from './state-editor-model.js'
+import { resolveAuthorParameters } from '../shared/author-parameters.mjs'
+import { renderHandoffPrompt } from '../shared/handoff-prompt.mjs'
 
 export const pointerLabel = path => path === '' ? '/' : path.slice(1).split('/').map(part => part.replace(/~1/g, '/').replace(/~0/g, '~')).join(' › ')
 export const stateKey = value => `${value.namespace}\u0000${value.path}`
@@ -61,9 +63,61 @@ export function comparePresets(before, after) {
   return changes
 }
 
-export function previewIsStale(preview, draft, sourceVersion, inputText, manualAgentIds) {
+export function effectivePromptPreviews(template, parameterValues) {
+  const { config } = resolveAuthorParameters(template, parameterValues)
+  const prompts = new Map(config.agents.map(agent => [agent.id, [
+    { handoffId: null, text: renderHandoffPrompt(agent.systemPrompt) }
+  ]]))
+  const agents = new Map(config.agents.map(agent => [agent.id, agent]))
+  for (const sender of config.agents) {
+    for (const handoff of sender.communication.handoffs ?? []) {
+      if (handoff.mode === 'notify') continue
+      prompts.get(handoff.to).push({
+        from: sender.id, fromName: sender.name, handoffId: handoff.id,
+        text: renderHandoffPrompt(agents.get(handoff.to).systemPrompt, handoff.id)
+      })
+    }
+  }
+  return prompts
+}
+
+export function previewHandoffChoices(template, parameterValues) {
+  const { config } = resolveAuthorParameters(template, parameterValues)
+  const members = new Map(config.agents.map(agent => [agent.id, agent]))
+  return config.agents.flatMap(sender => (sender.communication.handoffs ?? [])
+    .filter(handoff => handoff.mode !== 'notify' && members.has(handoff.to))
+    .map(handoff => ({
+      key: JSON.stringify([sender.id, handoff.to, handoff.id]),
+      from: sender.id, fromName: sender.name, to: handoff.to, toName: members.get(handoff.to).name,
+      handoffId: handoff.id
+    })))
+}
+
+export function previewHandoffSample(choice, { data, summary }) {
+  if (!choice) return undefined
+  return {
+    from: choice.from, to: choice.to, handoffId: choice.handoffId,
+    ...(summary ? { summary } : {}),
+    ...(data.trim() ? { data: JSON.parse(data) } : {})
+  }
+}
+
+export function previewMemberMaterials(member) {
+  const { scoped_records: scopedRecords, citation_catalog: citationCatalog, ...context } = member.context ?? {}
+  const reasons = [], missingSelections = []
+  for (const missing of member.missingSelections ?? []) {
+    const destination = ['scoped_records', 'citation_catalog'].includes(missing.type) ? reasons : missingSelections
+    destination.push(missing)
+  }
+  return { scopedRecords, citationCatalog, reasons, context, missingSelections }
+}
+
+export function previewIsStale(preview, draft, sourceVersion, inputText, manualAgentIds, parameterValues, incomingDraft) {
   return Boolean(preview && (preview.draftContent !== stableContent(draft) || (sourceVersion && preview.sourceVersion !== sourceVersion)
-    || (inputText !== undefined && preview.inputText !== inputText) || (manualAgentIds !== undefined && stableContent(preview.manualAgentIds) !== stableContent(manualAgentIds))))
+    || (inputText !== undefined && preview.inputText !== inputText) || (manualAgentIds !== undefined && stableContent(preview.manualAgentIds) !== stableContent(manualAgentIds))
+    || (parameterValues !== undefined && preview.parameterContent !== stableContent(parameterValues))
+    // The raw JSON keeps actor key order, which determines the displayed citation numbers.
+    || (incomingDraft !== undefined && preview.incomingContent !== stableContent(incomingDraft))))
 }
 
 export function stateEditRequest(snapshot, values) {

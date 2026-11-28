@@ -8,6 +8,7 @@ import { Check, Field, JsonField, More, Radio } from './fields.jsx'
 import { authorViews } from './author-pages.jsx'
 import { services, useKeyed } from './client-state.js'
 import { pointerLabel } from './author-model.js'
+import { ContractInput, ContractStringList } from './submission-contract-fields.jsx'
 
 export function ContextSection({ member, config, edit, json, conversationId }) {
   const view = useKeyed(authorViews, conversationId)
@@ -41,6 +42,7 @@ export function ContextSection({ member, config, edit, json, conversationId }) {
         </li>
       })}
     </ul>
+    <ScopedSourceControls member={member} config={config} edit={edit} keys={keys} />
     <fieldset className="rp-team-group">
       <legend>{t('compaction')}</legend>
       <Field label={t('historyCompactionInstructions')}>
@@ -54,6 +56,50 @@ export function ContextSection({ member, config, edit, json, conversationId }) {
       <JsonField label={t('contextRules')} value={member.context} binding={contextJson} />
     </More>
   </>
+}
+
+function ScopedSourceControls({ member, config, edit, keys }) {
+  const scopes = config.knowledge?.scopes ?? []
+  const sources = member.context.sources
+  const rows = sources.flatMap((source, index) => source.type === 'scoped_records' ? [{ source, index }] : [])
+  const add = () => edit({ context: { ...member.context, sources: [
+    ...sources, { type: 'scoped_records', scope: scopes[0].id, subjects: { character: true } }
+  ] } })
+  return <fieldset className="rp-team-group">
+    <legend>{t('author.scopeRows')}</legend>
+    {rows.map(({ source, index }, row) => {
+      const set = changes => edit({ context: updateSource(member, index, changes) })
+      const subjects = source.subjects ?? {}
+      const method = Object.hasOwn(subjects, 'fixed') ? 'fixed' : Object.hasOwn(subjects, 'fromRequest') ? 'request' : 'character'
+      const known = scopes.some(scope => scope.id === source.scope)
+      return <fieldset className="rp-team-source-selection" key={keys[index]}>
+        <legend>{t('sourceSelection', { n: row + 1 })}</legend>
+        <Field label={t('author.scopeChoice')} error={known ? '' : t('author.scopeMissing')}>
+          <select value={source.scope ?? ''} onChange={event => set({ scope: event.target.value })}>
+            {!known ? <option value={source.scope ?? ''} disabled>{source.scope || t('choose')}</option> : null}
+            {scopes.map(scope => <option key={scope.id} value={scope.id}>{scope.id}</option>)}
+          </select>
+        </Field>
+        <Field label={t('author.scopeSubjectMethod')}>
+          <select value={method} onChange={event => {
+            const value = event.target.value
+            set({ subjects: value === 'fixed' ? { fixed: [''] } : value === 'request' ? { fromRequest: '/group' } : { character: true } })
+          }}>
+            <option value="fixed">{t('author.scopeFixed')}</option>
+            <option value="request">{t('author.scopeFromRequest')}</option>
+            <option value="character">{t('author.scopeCharacter')}</option>
+          </select>
+        </Field>
+        {method === 'fixed' ? <ContractStringList label="scopeSubjectNames" values={subjects.fixed} required
+          onChange={fixed => set({ subjects: { fixed } })} /> : null}
+        {method === 'request' ? <ContractInput label="scopePointer" value={subjects.fromRequest} pointer root concrete
+          onChange={fromRequest => set({ subjects: { fromRequest } })} /> : null}
+        <button type="button" className="rp-team-link is-danger" onClick={() => edit({ context: removeSource(member, index) })}>{t('remove')}</button>
+      </fieldset>
+    })}
+    <button type="button" className="rp-team-quiet is-bordered" disabled={!scopes.length} onClick={add}>{t('author.scopeAdd')}</button>
+    {!scopes.length ? <p className="rp-team-note">{t('author.scopeUnavailable')}</p> : null}
+  </fieldset>
 }
 
 function SourceSelection({ source, index, number, member, config, edit, fields }) {

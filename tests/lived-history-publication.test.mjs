@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { bindWriterPresentation, draftPassageChoices, publicationLedgerTargets, resolveDraftPassageProofs, scopedDraftOutcomes,
-  validateDraftPresentation, worldPublicationOutcomes, writerPresentationCandidates } from '../src/host/lived-history-publication.mjs'
+  validateDraftPresentation, worldPublicationOutcomes, writerPresentationCandidates } from '../src/host/extensions/lived-history/lived-history-publication.mjs'
 
 const namespace = 'shared'
 const path = '/canon/events'
 const final = '「留下。」她说。她把茶杯搁下。楼上没有声音。'
-const rejected = '「两年前那张表，监护人那一栏是你签的字。」'
+const rejected = '「两年前那张清单，借用人那一栏是你签的字。」'
 const original = final + rejected
 
 function fixture({ body = final, status = 'completed', binding = 'world-request', pass = false } = {}) {
@@ -15,8 +15,8 @@ function fixture({ body = final, status = 'completed', binding = 'world-request'
   const ledger = [
     { id: 'old', source: '裁定', shown: '已呈现', content: '此前的事件。' },
     { id: 'new-input', source: '用户', shown: '已呈现', content: '你要我走吗？' },
-    { id: 'mixed', source: '裁定', shown: '已呈现', content: '星凛要他留下，提到表上的签名。', because: ['new-input'] },
-    { id: 'cup', source: '裁定', shown: '待呈现', content: '星凛把茶放到桌上。', because: ['mixed'] },
+    { id: 'mixed', source: '裁定', shown: '已呈现', content: '林遥要他留下，提到表上的签名。', because: ['new-input'] },
+    { id: 'cup', source: '裁定', shown: '待呈现', content: '林遥把茶放到桌上。', because: ['mixed'] },
     { id: 'floor', source: '幕外', shown: '未呈现', content: '吴老师在准备明天的事。' },
     { id: 'signature', source: '裁定', shown: '已呈现', content: '她提到两年前他签过表。' },
     { id: 'unquoted', source: '裁定', shown: '已呈现', content: '她看了窗外。' },
@@ -69,7 +69,7 @@ test('a mixed outcome becomes a trace and a rejected-only outcome becomes unseen
   ])
   assert.deepEqual(changes[0].target, { namespace, path: `${path}/2/shown`, value: '仅痕迹', expectedVersion: 6 })
   assert.deepEqual(ledger[2].because, ['new-input'])
-  assert.equal(ledger[2].content, '星凛要他留下，提到表上的签名。')
+  assert.equal(ledger[2].content, '林遥要他留下，提到表上的签名。')
   assert.ok(changes.every(change => change.target.path.endsWith('/shown')))
 })
 
@@ -100,14 +100,14 @@ test('a rejected quote cannot be marked as shown by reposting it in the final bo
 })
 
 test('numbered passages preserve exact excerpts, isolate distinct clauses, and never prebind ambiguous or paraphrased outcomes', () => {
-  const draft = '星凛说「留下」。\r\n\r\n她把茶杯搁下。 她说两年前你签过字，推来碟子。\n\n走廊安静。走廊安静。'
+  const draft = '林遥说「留下」。\r\n\r\n她把茶杯搁下。 她说两年前你签过字，推来碟子。\n\n走廊安静。走廊安静。'
   const outcomes = [
     { event: 'exact', content: '她把茶杯搁下。' },
     { event: 'ambiguous', content: '走廊安静。' },
-    { event: 'paraphrase', content: '星凛把点心递到面前。' }
+    { event: 'paraphrase', content: '林遥把点心递到面前。' }
   ]
   const packet = draftPassageChoices(draft, outcomes)
-  assert.deepEqual(packet.choices.map(({ text }) => text), ['星凛说「留下」。', '她把茶杯搁下。', '她说两年前你签过字，',
+  assert.deepEqual(packet.choices.map(({ text }) => text), ['林遥说「留下」。', '她把茶杯搁下。', '她说两年前你签过字，',
     '推来碟子。', '走廊安静。', '走廊安静。'])
   for (const { start, text } of packet.choices) assert.equal(draft.slice(start, start + text.length), text)
   assert.deepEqual(packet.outcomes.map(({ event }) => event), ['ambiguous', 'paraphrase'])
@@ -127,7 +127,7 @@ test('numbered confirmation uses actual final body and excludes only passages ov
   review.request.data.draft = '她说「你签过字。」她说「留下。」她又说「留下」。'
   run.publication.body = '她说「留下。」她又说「留下」。'
   review.result.data.issues = [{ quote: '「你签过字。」' }]
-  const packet = draftPassageChoices(review.request.data.draft, [{ event: 'mixed', content: '星凛要他留下，提到表上的签名。' }])
+  const packet = draftPassageChoices(review.request.data.draft, [{ event: 'mixed', content: '林遥要他留下，提到表上的签名。' }])
   const selected = packet.choices.filter(({ text }) => text.includes('你签过字') || text.includes('留下。')).map(({ id }) => id)
   review.publicationReview = resolveDraftPassageProofs(packet, [{ event: 'mixed', coverage: 'full', passages: selected }])
   assert.equal(targets().find(({ event }) => event === 'mixed').shown, '仅痕迹')

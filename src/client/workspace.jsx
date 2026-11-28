@@ -158,9 +158,13 @@ function Workspace({ conversationId }) {
   const setPage = next => workspaceUi.update(conversationId, { page: next })
   const config = editor?.draft || snapshot.config
   const changes = React.useMemo(() => draftChanges(editor, snapshot), [editor?.draft, editor?.parameterValues, editor?.dirty, snapshot.config, snapshot.parameterValues])
+  const validation = React.useMemo(() => {
+    if (!editor?.dirty) return ''
+    try { resolveAuthorParameters(editor.draft, editor.parameterValues); return '' } catch (cause) { return cause.message }
+  }, [editor?.draft, editor?.parameterValues, editor?.dirty])
   const invalid = invalidEntries(editor)
   const runMark = isActivePhase(run?.phase) ? 'active' : run?.phase === 'failed' ? 'failed' : ''
-  const teamMark = invalid.length ? 'failed' : editor?.dirty ? 'dirty' : ''
+  const teamMark = invalid.length || validation ? 'failed' : editor?.dirty ? 'dirty' : ''
   const options = PAGES.map(item => ({
     id: item, label: t(`nav.${item}`), title: t(`navHint.${item}`),
     ...(item === 'run' && runMark ? { mark: runMark, markLabel: t(`status.${run.phase}`) } : {}),
@@ -171,7 +175,7 @@ function Workspace({ conversationId }) {
     ? <div className="rp-team-placeholder" role="alert"><p>{t('errors.loadFailed')}</p><small>{snapshot.error}</small>
       <button type="button" className="rp-team-quiet is-bordered" onClick={() => void store.refreshConfig(conversationId, true).catch(() => {})}>{t('reload')}</button></div>
     : <p className="rp-team-placeholder">{t('loading')}</p>
-  else if (page === 'team') body = <TeamPage conversationId={conversationId} editor={editor} snapshot={snapshot} changes={changes} />
+  else if (page === 'team') body = <TeamPage conversationId={conversationId} editor={editor} snapshot={snapshot} changes={changes} validation={validation} />
   else if (page === 'presets') body = <PresetsPage conversationId={conversationId} editor={editor} snapshot={snapshot} actions={actions} />
   else if (page === 'trial') body = <TrialPage conversationId={conversationId} editor={editor} snapshot={snapshot} actions={actions} />
   else if (page === 'state') body = <StatePage conversationId={conversationId} editor={editor} snapshot={snapshot} />
@@ -198,15 +202,11 @@ function Workspace({ conversationId }) {
     </div> : null}
     <Segmented className="rp-team-nav" label={t('teamPages')} value={page} options={options} onChange={setPage} />
     <div className="rp-team-ws-body" role="tabpanel" id={panelId} aria-label={t(`nav.${page}`)}>{body}</div>
-    {editor?.draft ? <SaveBar conversationId={conversationId} editor={editor} actions={actions} changes={changes} invalid={invalid} /> : null}
+    {editor?.draft ? <SaveBar conversationId={conversationId} editor={editor} actions={actions} changes={changes} invalid={invalid} validation={validation} /> : null}
   </section>
 }
 
-function SaveBar({ conversationId, editor, actions, changes, invalid }) {
-  const validation = React.useMemo(() => {
-    if (!editor.dirty) return ''
-    try { resolveAuthorParameters(normalizeTeamConfig(editor.draft), editor.parameterValues); return '' } catch (cause) { return cause.message }
-  }, [editor.draft, editor.parameterValues, editor.dirty])
+function SaveBar({ conversationId, editor, actions, changes, invalid, validation }) {
   const nameOf = id => id === '$team' ? t('shell.teamSettings') : editor.draft.agents.find(agent => agent.id === id)?.name || id
   const openMember = (id, tab) => {
     workspaceUi.update(conversationId, { page: 'team', teamView: 'members', ...(tab ? { memberTab: tab } : {}) })

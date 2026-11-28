@@ -27,12 +27,22 @@ export function createTeamDeliveryAdapter(deliver, LlmAdapter) {
         throw new Error('Unknown RP Team local delivery route')
       }
       options.signal?.throwIfAborted()
-      const body = await deliver(options)
+      // The Team may release the body before the turn is over, when the writer is done and only background members
+      // are still working. The reader then sees the text at once; the stream finishes when the whole turn has settled.
+      let release
+      const released = new Promise(resolve => { release = text => resolve({ released: text }) })
+      const settled = Promise.resolve(deliver(options, release)).then(body => ({ body }), error => ({ error }))
+      const first = await Promise.race([released, settled])
       options.signal?.throwIfAborted()
-      if (typeof body !== 'string' || !body.trim()) {
+      if (first.released !== undefined) yield { type: 'text-delta', index: 0, text: first.released }
+      const final = first.released === undefined ? first : await settled
+      options.signal?.throwIfAborted()
+      if (final.error) throw final.error
+      if (typeof final.body !== 'string' || !final.body.trim()) {
         throw new Error('RP Team local delivery requires one non-empty assistant body')
       }
-      yield { type: 'text-delta', index: 0, text: body }
+      if (first.released === undefined) yield { type: 'text-delta', index: 0, text: final.body }
+      else if (final.body !== first.released) throw new Error('RP Team local delivery changed its body after releasing it')
       yield { type: 'finish', reason: { kind: 'stop' } }
     }
   }()

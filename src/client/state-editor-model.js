@@ -1,5 +1,5 @@
 import { editConfig } from './draft-state.js'
-import { setStateAccess } from './editor-model.js'
+import { removeMemoryCollections, setStateAccess } from './editor-model.js'
 
 export const VALUE_TYPES = ['string', 'number', 'boolean', 'object', 'array', 'null']
 const id = () => globalThis.crypto.randomUUID()
@@ -92,9 +92,31 @@ export function applyDefinitionForms(editor, forms) {
     if (value.op === 'not') return { ...value, condition: condition(value.condition) }
     return rewrite(value)
   }
-  const draft = { ...editor.draft, state: { ...editor.draft.state, definitions: forms.map(formDefinition) },
+  let draft = { ...editor.draft, state: { ...editor.draft.state, definitions: forms.map(formDefinition) },
     agents: moved.length ? editor.draft.agents.map(agent => ({ ...agent, statePermissions: agent.statePermissions.map(rewrite),
       triggers: agent.triggers.map(trigger => trigger.type === 'condition' ? { ...trigger, condition: condition(trigger.condition) } : trigger) })) : editor.draft.agents }
+  const isSamePath = (left, right) => left.namespace === right.namespace && left.path === right.path
+  const keptSources = forms.flatMap(form => form.source ? [form.source] : [])
+  const removed = editor.draft.state.definitions.filter(definition => !keptSources.some(source => isSamePath(definition, source)))
+  if (draft.memory) {
+    const collections = draft.memory.collections
+    draft = removeMemoryCollections(draft, collections.filter(row => removed.some(source => isSamePath(row, source))).map(row => row.id))
+    if (moved.length) draft = { ...draft, memory: { ...draft.memory, collections: draft.memory.collections.map(rewrite) } }
+  }
+  if (draft.knowledge && (removed.length || moved.length)) {
+    const scopes = draft.knowledge.scopes.map(scope => {
+      const namespace = editor.draft.memory?.collections.find(row => row.id === scope.collection)?.namespace
+      const current = draft.memory?.collections.find(row => row.id === scope.collection)?.namespace
+      const subjectMaps = (scope.subjectMaps ?? []).filter(map => !removed.some(item => isSamePath(item, { namespace, path: map.path })))
+        .map(map => {
+          const destination = moved.find(form => form.type === 'object' && form.namespace === current &&
+            isSamePath(form.source, { namespace, path: map.path }))
+          return destination ? { ...map, path: statePath(destination.parts) } : map
+        })
+      return { ...scope, subjectMaps }
+    })
+    draft = { ...draft, knowledge: { ...draft.knowledge, scopes } }
+  }
   if (moved.length) for (const agent of draft.agents) {
     for (const key of Object.keys(rawJson)) if (!invalid[key] && (key === `${agent.id}:statePermissions` || key.startsWith(`${agent.id}:condition-`))) delete rawJson[key]
   }

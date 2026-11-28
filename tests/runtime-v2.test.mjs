@@ -423,6 +423,66 @@ test('internal result submission rejects a missing summary before saving it', as
   assert.equal(submissions, 0)
 })
 
+test('handoff data sent as a JSON string is parsed into the object the contract expects', async () => {
+  const tools = new Map()
+  const seen = { send: [], request: [], submit: [] }
+  const member = agent('worker')
+  registerTeamTools({
+    agentCtx: { tools: { register: tool => { tools.set(tool.name, tool); return () => {} } } },
+    defineTool,
+    member,
+    run: { outputAgentId: 'publisher', communication: { messagesFor: () => [],
+      send: async args => { seen.send.push(args.data); return {} },
+      request: async args => { seen.request.push(args.data); return {} } } },
+    stateStore: {},
+    assertActiveCaller: () => {},
+    assertInternalAuthority: () => {},
+    requestDepth: () => 0, requestExecutionId: () => 'execution-1',
+    record: () => {}, persistRun: () => {}, saveDraft: () => {},
+    submitInternal: args => { seen.submit.push(args.data); return {} }, publish: () => {}
+  })
+  const exec = { agent: { session: { id: 'worker-session' } } }
+  const data = { mode: '裁定', question: '她同意吗？', beats: [{ who: 'a' }] }
+  await tools.get('rp_team_request').execute({ to: 'target', handoffId: 'ask', summary: 's', data: JSON.stringify(data) }, exec)
+  await tools.get('rp_team_send').execute({ to: 'target', handoffId: 'tell', summary: 's', data: ' ' + JSON.stringify(data) + '\n' }, exec)
+  await tools.get('rp_team_submit_internal').execute({ summary: 's', data: JSON.stringify(data) }, exec)
+  assert.deepEqual(seen, { send: [data], request: [data], submit: [data] })
+  // Only a string that parses to an object or array is replaced; other strings reach the contract unchanged.
+  for (const value of ['plain words', '"quoted"', '{"broken": ', '42']) {
+    await tools.get('rp_team_request').execute({ to: 'target', handoffId: 'ask', summary: 's', data: value }, exec)
+    assert.equal(seen.request.at(-1), value)
+  }
+  const schema = tools.get('rp_team_request').parameters.properties.data
+  assert.match(schema.description, /JSON object, not a JSON-encoded string/u, 'the tool tells the model to send an object')
+  assert.equal(schema.type, undefined, 'the native schema still accepts a string so the host can repair it')
+})
+
+test('every JSON tool argument sent as a JSON string is parsed, not only handoff data', async () => {
+  const tools = new Map()
+  const seen = []
+  registerTeamTools({
+    agentCtx: { tools: { register: tool => { tools.set(tool.name, tool); return () => {} } } },
+    defineTool,
+    member: agent('clerk'),
+    run: { outputAgentId: 'publisher', communication: { messagesFor: () => [], send: async () => ({}), request: async () => ({}) } },
+    stateStore: {},
+    assertActiveCaller: () => {},
+    assertInternalAuthority: () => {},
+    requestDepth: () => 0, requestExecutionId: () => 'execution-1',
+    record: () => {}, persistRun: () => {}, saveDraft: () => {},
+    // A typed submission tool, like the clerk's single-group selection, declares its own JSON arguments.
+    submissionParameters: { summary: { type: 'string', required: true }, selection: { type: 'json', required: true }, note: { type: 'string' } },
+    submitInternal: args => { seen.push(args); return {} }, publish: () => {}
+  })
+  const selection = { slot: 1, group: ['裴茵'], evidence: { 裴茵: { knows: ['a'] } } }
+  const submit = tools.get('rp_team_submit_internal')
+  await submit.execute({ summary: 's', selection: JSON.stringify(selection), note: '{"kept": "as text"}' }, { agent: { session: { id: 'clerk-session' } } })
+  assert.deepEqual(seen[0].selection, selection)
+  assert.equal(seen[0].note, '{"kept": "as text"}', 'a string parameter keeps its text even when it looks like JSON')
+  assert.match(submit.parameters.properties.selection.description, /not as JSON-encoded strings/u)
+  assert.equal(submit.parameters.properties.note.description, undefined)
+})
+
 test('an authorized activation request is visible to its target without ordinary message receive permission', async () => {
   const writer = agent('writer', { communication: { sendTo: [], receiveFrom: [], requestTo: ['target'], requestFrom: [] } })
   const target = agent('target', {
@@ -622,4 +682,17 @@ test('trace keeps ordered evidence and actual token counts without prompts, resp
   assert.equal(failedDeliverySummary.assistantSeq, 17,
     'a durable but uncommitted assistant body can still locate its run trace')
   assert.equal(failedDeliverySummary.productCommitStaged, true)
+})
+
+test('an inherited model ignores a preset reasoning effort it does not offer; a named model still rejects it', async () => {
+  const { resolveAgentModel } = await import('../src/host/agent-composition.mjs')
+  const llm = { resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'high' }] } }) }
+  const member = modelRef => ({ name: 'Clerk', modelRef, parameters: { temperature: 0.2, reasoningEffort: 'low' }, compaction: {} })
+  const ignored = []
+  const model = await resolveAgentModel(member('inherit'), { provider: 'p', model: 'm', reasoningEffort: 'high' }, llm, detail => ignored.push(detail))
+  assert.deepEqual(model, { provider: 'p', model: 'm', reasoningEffort: 'high', temperature: 0.2 })
+  assert.deepEqual(ignored, [{ parameter: 'reasoningEffort', value: 'low', provider: 'p', model: 'm' }])
+  const bare = await resolveAgentModel(member('inherit'), { provider: 'p', model: 'm' }, llm)
+  assert.equal(Object.hasOwn(bare, 'reasoningEffort'), false)
+  await assert.rejects(resolveAgentModel(member({ provider: 'p', model: 'm' }), undefined, llm), { code: 'RP_TEAM_UNSUPPORTED_MODEL_PARAMETER' })
 })

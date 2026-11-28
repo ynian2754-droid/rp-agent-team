@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { finishSingleGroupClerk } from '../src/host/lived-history-clerk-turn.mjs'
+import { finishSingleGroupClerk } from '../src/host/extensions/lived-history/lived-history-clerk-turn.mjs'
 import { teamError } from '../src/shared/schema.mjs'
 
-function scenario({ present = ['星凛'], standard = false, simulation = [], review = [] } = {}) {
+function scenario({ present = ['林遥'], standard = false, simulation = [], review = [] } = {}) {
   const calls = []
   const requests = []
   const accepted = []
@@ -14,7 +14,7 @@ function scenario({ present = ['星凛'], standard = false, simulation = [], rev
       ...(!standard ? [{ id: 'check-sim', to: 'checker', mode: 'await', compactReview: 'simulation', scopedReview: true, terminal: true }] : [])
     ] }
   }
-  const selection = { slot: 1, group: ['星凛'], evidence: { 星凛: { knows: ['envelope'] } }, midbeat: [0] }
+  const selection = { slot: 1, group: ['林遥'], evidence: { 林遥: { knows: ['envelope'] } }, midbeat: [0] }
   const invoke = (args = { summary: '选好在场人物和证据', selection }) => finishSingleGroupClerk({
     source: { present }, member: agent, args,
     latestSimulation: () => requests.at(-1),
@@ -29,7 +29,7 @@ function scenario({ present = ['星凛'], standard = false, simulation = [], rev
       const row = { ref: `ask-sim-1#${requests.length + 1}`, status: result ? 'failed' : 'completed' }
       requests.push(row)
       if (result) throw result
-      return { ref: row.ref, data: { beats: [{ who: '星凛', says: ['留下'] }] } }
+      return { ref: row.ref, data: { beats: [{ who: '林遥', says: ['留下'] }] } }
     },
     acceptSimulation: async ({ ref }) => {
       accepted.push(ref)
@@ -56,7 +56,7 @@ test('one clerk selection dispatches the scoped review and returns the exact acc
   })
   assert.deepEqual(accepted, ['ask-sim-1#1'])
   assert.deepEqual(submitted.data, {
-    groups: [{ slot: 1, people: ['星凛'], beats: { $ref: 'ask-sim-1#1', pointer: '/beats' } }],
+    groups: [{ slot: 1, people: ['林遥'], beats: { $ref: 'ask-sim-1#1', pointer: '/beats' } }],
     relays: 0, untreated: [], check: '已通过核验'
   })
 })
@@ -76,11 +76,11 @@ test('a timed-out simulation gets exactly one retry with the exact previous pack
   const failed = await twice.invoke()
   assert.deepEqual(twice.calls.map(item => item.handoffId), ['ask-sim-1', 'ask-sim-1', 'submit'])
   assert.deepEqual(twice.accepted, [])
-  assert.deepEqual(failed.data.untreated, ['星凛'])
+  assert.deepEqual(failed.data.untreated, ['林遥'])
 })
 
 test('only the repaired simulation is approved after the fresh review', async () => {
-  const issues = [{ who: '星凛', kind: '读心', note: '只回应听见的话' }]
+  const issues = [{ who: '林遥', kind: '读心', note: '只回应听见的话' }]
   const { invoke, calls, accepted, staged } = scenario({ review: [{ pass: false, issues }] })
   const submitted = await invoke()
 
@@ -94,7 +94,7 @@ test('only the repaired simulation is approved after the fresh review', async ()
   const rejected = scenario({ review: [{ pass: false, issues }, { pass: false, issues }] })
   const failed = await rejected.invoke()
   assert.deepEqual(rejected.accepted, [])
-  assert.deepEqual(failed.data.untreated, ['星凛'])
+  assert.deepEqual(failed.data.untreated, ['林遥'])
   assert.deepEqual(failed.data.groups, [])
 })
 
@@ -104,11 +104,11 @@ test('review timeout returns an untreated group with no simulation state writes'
 
   assert.deepEqual(calls.map(item => item.handoffId), ['ask-sim-1', 'check-sim', 'submit'])
   assert.deepEqual(accepted, [])
-  assert.deepEqual(submitted.data, { groups: [], relays: 0, untreated: ['星凛'], check: '核验超时' })
+  assert.deepEqual(submitted.data, { groups: [], relays: 0, untreated: ['林遥'], check: '核验超时' })
 })
 
 test('single-group dispatch rejects partial, relay and late selection before requesting anything', async () => {
-  const split = scenario({ present: ['星凛', '吴老师'] })
+  const split = scenario({ present: ['林遥', '吴老师'] })
   await assert.rejects(split.invoke(), { code: 'RP_TEAM_MATERIAL_PACK_INVALID' })
   assert.deepEqual(split.calls, [])
   const { invoke, calls, requests, selection } = scenario()

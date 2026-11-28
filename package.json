@@ -1,6 +1,6 @@
 {
   "name": "@rp-team/dsh-roleplay-team",
-  "version": "0.7.19",
+  "version": "0.9.13",
   "packageManager": "pnpm@11.22.0",
   "description": "Configurable agent teams for ElecKoi roleplay",
   "license": "AGPL-3.0-or-later",
@@ -34,6 +34,7 @@
     "lib/typert.host.d.ts",
     "lib/typert.remote-client.js",
     "lib/typert.remote-client.d.ts",
+    "lib/typert.remote-client.d.ts.map",
     "dist/host/remote-types.js",
     "dist/host/remote-types.d.ts",
     "src",
@@ -45,6 +46,7 @@
     "patches",
     "pnpm-workspace.yaml",
     "README.md",
+    "COMPATIBILITY.md",
     "LICENSE",
     "NOTICE.md",
     "pnpm-lock.yaml",
@@ -66,22 +68,21 @@
     "pack:dshbundle": "node scripts/build.mjs && node scripts/pack.mjs"
   },
   "devDependencies": {
-    "@deepseek-ai/dsh-typert-generator": "0.2.2-rc.1",
+    "@deepseek-ai/dsh-typert-generator": "0.2.2-rc.5",
     "esbuild": "0.25.12",
     "typescript": "6.0.3",
     "zod": "4.4.3"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "4.1.0",
-    "@deepseek-ai/dsh-experimental-agent-team": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-llm": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-scope": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-tools": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-typert-protocol": "0.2.2-rc.1",
+    "@deepseek-ai/dsh-llm": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-scope": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-typert-protocol": "0.2.2-rc.5",
     "yaml": "2.9.0"
   },
   "engines": {
-    "dsh": "0.2.2-rc.1"
+    "dsh": "0.2.2-rc.5"
   },
   "dsh": {
     "bundle": {

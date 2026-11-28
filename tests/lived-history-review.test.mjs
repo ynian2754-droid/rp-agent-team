@@ -2,14 +2,14 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { childPolicy, createChildContextData } from '../src/host/agent-context.mjs'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { enforceSimulationReview, prepareReviewData, projectDraftLaneMessage, scopedDraftLane, scopedDraftPremiseEvidence, scopedDraftSceneEvidence, scopedReviewEvidence, scopedReviewPrompt, simulationFindings, validateScopedReviewVerdict } from '../src/host/lived-history-review.mjs'
+import { enforceSimulationReview, prepareReviewData, projectDraftLaneMessage, scopedDraftLane, scopedDraftPremiseEvidence, scopedDraftSceneEvidence, scopedReviewEvidence, scopedReviewPrompt, simulationFindings, validateScopedReviewVerdict } from '../src/host/extensions/lived-history/lived-history-review.mjs'
 import { registerTeamTools } from '../src/host/team-tools.mjs'
 
 const packet = {
-  slot: 1, player: '用户', group: ['星凛'], now: '书房',
+  slot: 1, player: '用户', group: ['林遥'], now: '书房',
   stimulus: [{ event: 'present', content: '用户问她要不要留下。' }], relay: [],
   people: {
-    星凛: {
+    林遥: {
       knows: [{ id: 'event-1', when: '周一', what: '她曾开口挽留' }],
       precedents: [{ id: 'event-2', when: '周日', what: '她在类似场景选择沉默' }],
       memories: [{ key: 'm1', event: 'event-1', storyTime: '周一' }, { key: 'm2', event: 'present' }],
@@ -18,7 +18,7 @@ const packet = {
   }
 }
 const beat = {
-  who: '星凛', says: ['留下。'], does: '把碟子推过去。', withheld: '没有说为什么。',
+  who: '林遥', says: ['留下。'], does: '把碟子推过去。', withheld: '没有说为什么。',
   grounds: [{ ref: 'event-1' }, { ref: 'event-2' }], departs: '她这次开了口。', wrote: ['last']
 }
 
@@ -87,7 +87,7 @@ test('scoped checker only receives its active draft and authorized evidence for 
       assert.equal(path, eventPath.path)
       reads++
       return { value: [
-        { id: 'used', storyTime: '今日', perceivers: [{ who: '星凛', how: '亲历', what: 'Unreviewed private details' }] },
+        { id: 'used', storyTime: '今日', perceivers: [{ who: '林遥', how: '亲历', what: 'Unreviewed private details' }] },
         { id: 'archived', active: false, storyTime: '昨天' },
         { id: 'unrelated', storyTime: 'Never dispatched' }
       ] }
@@ -99,7 +99,7 @@ test('scoped checker only receives its active draft and authorized evidence for 
   assert.deepEqual(packet.stateToolAccess, [])
   assert.deepEqual(packet.agentContext.sources, {
     agent_messages: [draft],
-    review_evidence: [{ id: 'used', storyTime: '今日', perceivers: [{ who: '星凛', how: '亲历' }] }]
+    review_evidence: [{ id: 'used', storyTime: '今日', perceivers: [{ who: '林遥', how: '亲历' }] }]
   })
   const prompt = childPolicy(agent, run, 1, new Map([['active', { ...packet, agentId: agent.id, activationNo: 1 }]]))
   assert.match(prompt, /Prose rules/)
@@ -131,16 +131,16 @@ test('draft checker receives only the referenced world result’s file cues with
   const agent = { id: 'checker', context: { sources: [{ type: 'agent_messages', agentIds: ['writer'] }] },
     execution: { livedHistoryDialoguePremises: true }, statePermissions: [],
     triggers: [{ type: 'requested_by_agent', from: ['writer'] }] }
-  const draft = { requestId: 'active', from: 'writer', to: agent.id, type: 'request', data: { draft: '按钮灰着。' } }
+  const draft = { requestId: 'active', from: 'writer', to: agent.id, type: 'request', data: { draft: '箱盖裂开。' } }
   const request = { requestId: 'active', from: 'writer', to: agent.id, sourceExecutionId: 'writer:1',
     scopedReview: true, compactReview: 'draft', worldReviewRequestId: 'chosen-world' }
   const world = { requestId: 'chosen-world', handoffId: 'ask-world', status: 'completed', from: 'writer', to: 'world',
     sourceExecutionId: 'writer:1', targetExecutionId: 'world:2' }
   const file = (requestId, sourceExecutionId, sceneCues) => ({ requestId, sourceExecutionId, handoffId: 'ask-file',
     status: 'completed', from: 'world', request: { data: { sceneCues, stimulus: ['不可转交的档案'] } } })
-  const cues = [{ content: '按钮灰着。', perceivers: ['O4'] }, { content: '尾巴绕到膝盖。', perceivers: ['O4', '星凛'] }]
+  const cues = [{ content: '箱盖裂开。', perceivers: ['周闻'] }, { content: '窗边百叶晃了一下。', perceivers: ['周闻', '林遥'] }]
   const current = file('current-file', 'world:2', cues.map(cue => ({ ...cue, note: '不可转交的附注' })))
-  const other = file('other-file', 'world:3', [{ content: '不相关', perceivers: ['星凛'] }])
+  const other = file('other-file', 'world:3', [{ content: '不相关', perceivers: ['林遥'] }])
   const run = { config: { state: { definitions: [] } }, handoffRequests: [world, current, other],
     communication: { getRequest: () => request, allMessages: () => [draft] } }
   const stateStore = { snapshot: () => ({}), versionsSnapshot: () => ({}) }
@@ -164,22 +164,22 @@ test('draft checker receives only the referenced world result’s file cues with
 test('dialogue review can verify directly cited published causes without revealing unpublished details', () => {
   const ledger = { namespace: 'shared', path: '/canon/events' }
   const events = [
-    { id: 'visible', shown: '已呈现', source: '正文', content: 'O4 把茶杯搁回托盘。', because: ['earlier'] },
+    { id: 'visible', shown: '已呈现', source: '正文', content: '周闻把茶杯搁回托盘。', because: ['earlier'] },
     { id: 'earlier', shown: '已呈现', content: '已公开但没有直接引用' },
     { id: 'archived', active: false, shown: '已呈现', content: '已归档事实' },
     { id: 'private', shown: '未呈现', content: '未公开发生的秘密' },
     { id: 'hint', shown: '仅痕迹', content: '仅留痕迹的暗线' },
     { id: 'unrelated', shown: '已呈现', content: '无关事实' },
     { id: 'line', source: '裁定', content: '她提到他刚才把茶杯放下。', because: ['visible', 'archived', 'private', 'hint'],
-      perceivers: [{ who: 'O4', how: '亲历', what: '不额外投递的说法' }] }
+      perceivers: [{ who: '周闻', how: '亲历', what: '不额外投递的说法' }] }
   ]
   const message = { data: { world_return: { established: [{ event: 'line' }] } } }
-  const baseline = [{ id: 'line', source: '裁定', perceivers: [{ who: 'O4', how: '亲历' }] }]
+  const baseline = [{ id: 'line', source: '裁定', perceivers: [{ who: '周闻', how: '亲历' }] }]
   const agent = { id: 'checker', execution: { livedHistoryDialoguePremises: true }, statePermissions: [{ ...ledger, access: 'read' }] }
   const run = { config: { memory: { collections: [{ id: 'events', ...ledger }] }, state: { definitions: [ledger] } } }
   const stateStore = { read: () => ({ value: events }) }
   const evidence = scopedReviewEvidence('draft', message, { run, agent, stateStore })
-  assert.deepEqual(evidence, [...baseline, { id: 'visible', shown: '已呈现', source: '正文', relation: 'cause', content: 'O4 把茶杯搁回托盘。' }])
+  assert.deepEqual(evidence, [...baseline, { id: 'visible', shown: '已呈现', source: '正文', relation: 'cause', content: '周闻把茶杯搁回托盘。' }])
   assert.deepEqual(scopedReviewEvidence('simulation', { data: { packs: [{ stimulus: [{ event: 'line' }] }] } }, { run, agent, stateStore }), baseline)
   assert.deepEqual(scopedReviewEvidence('draft', message, { run, agent: { ...agent, execution: {} }, stateStore }), baseline)
   assert.deepEqual(scopedReviewEvidence('draft', message, { run, agent: { ...agent, statePermissions: [] },
@@ -202,23 +202,23 @@ test('independent dialogue premises come only from the authorized frozen base of
     statePermissions: [{ namespace, path, access: 'read' }, { namespace, path: `${path}/2/content`, access: 'none' }] }
   const run = { conversationId: 'c', runId: 'r', config: { memory: { collections: [{ id: 'events', namespace, path }] },
     state: { definitions: [{ namespace, path }] } } }
-  const known = { id: 'guardian', source: '开卷', shown: '未呈现', content: '他是她的法定监护人。',
-    perceivers: [{ who: '星凛', how: '亲历' }] }
+  const known = { id: 'custodian', source: '开卷', shown: '未呈现', content: '那件工具一直由他保管。',
+    perceivers: [{ who: '林遥', how: '亲历' }] }
   const caseRows = [known,
-    { id: 'review-form', source: '裁定', shown: '已呈现', content: '表上体检报告一栏空着。', because: ['guardian', 'redacted', 'secret'] },
+    { id: 'blank-tag', source: '裁定', shown: '已呈现', content: '工具手柄的标签留白。', because: ['custodian', 'redacted', 'secret'] },
     { id: 'redacted', source: '裁定', shown: '已呈现', content: '不可读' },
     { id: 'secret', source: '幕外', shown: '未呈现', content: '隐藏的名字。' },
     { id: 'irrelevant', source: '开卷', shown: '已呈现', content: '别处发生的事。' },
     { id: 'archive', source: '裁定', shown: '已呈现', content: '已撤销的边缘证据。', active: false },
     { id: 'trace', source: '裁定', shown: '仅痕迹', content: '完整暗线。' },
-    { id: 'prewritten', source: '开卷', shown: '未呈现', content: '角色只听说的消息。', perceivers: [{ who: '星凛', how: '听说' }] },
+    { id: 'prewritten', source: '开卷', shown: '未呈现', content: '角色只听说的消息。', perceivers: [{ who: '林遥', how: '听说' }] },
     { id: 'reported-overreach', source: '正文越权', shown: '已呈现', content: '此前的正文越权仍没有确立事实。' },
     { id: 'summary', source: '摘要', shown: '已呈现', content: '摘要只整合记载，不能确立新事。' }
   ]
-  const loop = { id: 'current-generated', source: '裁定', shown: '已呈现', content: '监护人栏印着他的名字。', because: ['redacted', 'secret'] }
+  const loop = { id: 'current-generated', source: '裁定', shown: '已呈现', content: '工具手柄的标签印着他的名字。', because: ['redacted', 'secret'] }
   const message = { data: { current_input: '我要你说真话。', world_return: {
-    established: ['review-form', 'current-generated', 'archive', 'trace', 'prewritten', 'reported-overreach', 'summary'].map(event => ({ event })),
-    perceivable: [{ who: 'O4', what: '她说那一格有他的名字。' }], attempts: [{ beats: [{ says: ['名字已经印在表上。'] }] }]
+    established: ['blank-tag', 'current-generated', 'archive', 'trace', 'prewritten', 'reported-overreach', 'summary'].map(event => ({ event })),
+    perceivable: [{ who: '周闻', what: '她说那张标签有他的名字。' }], attempts: [{ beats: [{ says: ['名字已经印在标签上。'] }] }]
   } } }
   const stateStore = { status: endpoint => {
     assert.deepEqual(endpoint, { conversationId: 'c', runId: 'r' })
@@ -226,9 +226,9 @@ test('independent dialogue premises come only from the authorized frozen base of
   }, read: () => ({ value: [...caseRows, loop] }) }
   const projected = scopedDraftPremiseEvidence(message, { run, agent, stateStore })
   assert.deepEqual(projected.map(({ id, content }) => [id, content]), [
-    ['guardian', '他是她的法定监护人。'], ['review-form', '表上体检报告一栏空着。']
+    ['custodian', '那件工具一直由他保管。'], ['blank-tag', '工具手柄的标签留白。']
   ])
-  assert.deepEqual(projected[0].perceivers, [{ who: '星凛', how: '亲历' }])
+  assert.deepEqual(projected[0].perceivers, [{ who: '林遥', how: '亲历' }])
   assert.ok(!scopedReviewEvidence('draft', message, { run, agent, stateStore }).some(row => row.content !== undefined))
   assert.deepEqual(scopedDraftPremiseEvidence(message, { run, agent: { ...agent, statePermissions: [] },
     stateStore: { status: () => assert.fail('Must not read unauthorized ledger') } }), [])
@@ -253,14 +253,14 @@ test('draft lanes receive the same manuscript and only the evidence needed for t
     draft, current_input: '我停手。', world_return: {
       established: [{ event: 'form', content: '她让托盘挪开。' }],
       perceivable: [{ who: 'user', what: '显示器是暗的。' }],
-      not_reveal: ['放在她心里的决定'], attempts: [{ slot: 1, people: ['星凛'], beats: [{ who: '星凛', does: '推托盘', withheld: '心事' }] }],
+      not_reveal: ['放在她心里的决定'], attempts: [{ slot: 1, people: ['林遥'], beats: [{ who: '林遥', does: '推托盘', withheld: '心事' }] }],
       hidden: ['不应投影字段']
     }, presentation: ['私有账本匹配']
   } }
   const project = lane => projectDraftLaneMessage(original, lane).data
   assert.deepEqual(project('fact'), { draft, current_input: original.data.current_input, world_return: {
     established: original.data.world_return.established, perceivable: original.data.world_return.perceivable,
-    attempts: [{ slot: 1, people: ['星凛'], beats: [{ who: '星凛', does: '推托盘' }] }]
+    attempts: [{ slot: 1, people: ['林遥'], beats: [{ who: '林遥', does: '推托盘' }] }]
   } })
   assert.deepEqual(project('presentation'), { draft, world_return: {
     established: original.data.world_return.established, perceivable: original.data.world_return.perceivable,

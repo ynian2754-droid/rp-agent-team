@@ -2,6 +2,8 @@
 // it records which saved revision the draft started from so a save can never
 // silently overwrite a newer remote configuration.
 
+import { removeMemoryCollections, retainKnowledgeScopes } from './editor-model.js'
+
 const RAW_FIELDS = ['parameters', 'context', 'statePermissions', 'capabilities']
 
 export function stableJson(value) {
@@ -74,7 +76,25 @@ export function editConfig(state, config, { keepStateForms = false } = {}) {
     delete invalid['$team:definitions']
     state = { ...state, stateForms: undefined, invalid }
   }
+  const scopedBefore = state.draft.knowledge?.scopes ?? []
+  const scopedAfter = new Set((config.knowledge?.scopes ?? []).map(scope => scope.id))
+  const removedScopes = scopedBefore.filter(scope => !scopedAfter.has(scope.id))
+  if (removedScopes.length) {
+    const removed = new Set(removedScopes.map(scope => scope.id))
+    const stale = new Set(state.draft.agents.filter(agent => agent.context.sources.some(source =>
+      source.type === 'scoped_records' && removed.has(source.scope))).map(agent => `${agent.id}:context`))
+    const drop = key => stale.has(key) || removedScopes.some(scope => key === `$team:knowledge-${scope.id}`)
+    state = { ...state, invalid: clearKeys(state.invalid, drop), rawJson: clearKeys(state.rawJson, drop) }
+  }
   return { ...state, draft: config, dirty: true, error: '', notice: '' }
+}
+
+export function removeMemoryCollectionDraft(state, collectionId) {
+  return editConfig(state, removeMemoryCollections(state.draft, [collectionId]))
+}
+
+export function removeKnowledgeScopeDraft(state, scopeId) {
+  return editConfig(state, retainKnowledgeScopes(state.draft, scope => scope.id !== scopeId))
 }
 
 function clearKeys(record, predicate) {
@@ -106,9 +126,24 @@ export function setRawJson(state, key, raw, invalid) {
   return { ...state, rawJson: { ...state.rawJson, [key]: raw }, invalid: next }
 }
 
-export function dropMemberBuffers(state, memberId) {
-  const drop = key => key.startsWith(`${memberId}:`)
-  return { ...state, invalid: clearKeys(state.invalid, drop), rawJson: clearKeys(state.rawJson, drop) }
+export function removeMemberDraft(state, draft, memberId, conversationId) {
+  const typedPrefixes = [`${conversationId}/${memberId}/`]
+  const draftPrefixes = [`${memberId}:`]
+  for (const sender of state.draft.agents) {
+    if (sender.id === memberId) continue
+    const retained = new Map((draft.agents.find(agent => agent.id === sender.id)?.communication.handoffs ?? []).map(rule => [rule.id, rule]))
+    for (const rule of sender.communication.handoffs ?? []) {
+      const current = retained.get(rule.id)
+      if (current && (!rule.redo?.review || current.redo?.review)) continue
+      const path = `${conversationId}/${sender.id}/${rule.id}/${current ? 'redo' : ''}`
+      typedPrefixes.push(path)
+      draftPrefixes.push(`${sender.id}:handoff-${rule.id}-${path}`)
+    }
+  }
+  const drop = key => draftPrefixes.some(prefix => key.startsWith(prefix))
+  const next = editConfig(state, draft)
+  return { state: { ...next, invalid: clearKeys(next.invalid, drop), rawJson: clearKeys(next.rawJson, drop),
+    selectedId: draft.agents[0].id, view: 'roster' }, typedPrefixes }
 }
 
 export function invalidEntries(state) {
@@ -121,7 +156,10 @@ export function invalidEntries(state) {
 const SECTION_BY_FIELD = { parameters: 'identity', context: 'context', statePermissions: 'state', capabilities: 'output', trustedTools: 'output' }
 
 export function sectionForField(field) {
-  return field.includes('condition-') ? 'trigger' : field.startsWith('handoff-') ? 'communication' : SECTION_BY_FIELD[field] || 'identity'
+  if (field.includes('condition-')) return 'trigger'
+  if (field.startsWith('handoff-')) return 'communication'
+  if (field.startsWith('standalone-')) return 'output'
+  return SECTION_BY_FIELD[field] || 'identity'
 }
 
 /**

@@ -1,6 +1,6 @@
-# RP Agent Team 0.7.19 安装与数据导入
+# RP Agent Team 0.9.0 安装与数据导入
 
-RP Agent Team 0.7.19 可用于电子爱 v0.3.0 Windows x64，搭配 DSH 0.2.2-rc.1、Cordis 4.1.0 和 Electron 44.7.0。宿主补丁扩展正式聊天保存、状态回执、归档、轨迹和隔离试演。插件配置沿用 schema 2。v0.2.20 和 v0.2.21 使用各自的宿主补丁。 [官方 v0.3.0 Windows 构建源码](https://github.com/eleckoi/ElecKoi/commit/b0f4a5dada412acb595d58678c7f468fec866eb0) · [版本与补丁](../host-patch/README.md)
+本指南以电子爱 v0.3.0 Windows x64 桌面源码构建为主。RP Agent Team 0.9.0 搭配 DSH 0.2.2-rc.1、Cordis 4.1.0 和 Electron 44.7.0。宿主补丁扩展正式聊天保存、状态回执、归档、轨迹和隔离试演。插件配置沿用 schema 2。v0.2.20 和 v0.2.21 使用各自的宿主补丁。 [官方 v0.3.0 Windows 构建源码](https://github.com/eleckoi/ElecKoi/commit/b0f4a5dada412acb595d58678c7f468fec866eb0) · [版本与补丁](../host-patch/README.md)
 
 ## 构建和安装
 
@@ -16,11 +16,17 @@ pnpm --filter eleckoi-desktop build
 pnpm check:electron-sqlite
 ```
 
-`$patchPath` 为 v0.3.0 对应的 `eleckoi-v0.3.0-win-rp-team-v0.7.4.patch` 的绝对路径。宿主使用其锁定的 pnpm 10.32.1。启动构建后的 `apps/desktop` 时，为 Electron 传入独立的 `--user-data-dir`。在 DSH 插件管理器导入 `rp-team-dsh-roleplay-team-0.7.19.tgz`，按提示重启，然后打开角色聊天，点击输入区的「角色团队」。在「预设」中导入需要的 `.rp-team.json`，应用到指定的聊天后保存。 [插件安装包](https://github.com/ynian2754-droid/rp-agent-team/releases/tag/v0.7.19) · [预设下载](https://github.com/ynian2754-droid/rp-agent-team-presets)
+`$patchPath` 为 v0.3.0 对应的 `eleckoi-v0.3.0-win-rp-team-v0.7.4.patch` 的绝对路径。宿主使用其锁定的 pnpm 10.32.1。启动构建后的 `apps/desktop` 时，为 Electron 传入独立的 `--user-data-dir`。
 
-### 可选：让宿主重发写坏的工具调用
+从插件 0.9.0 源码构建时，在插件仓库使用 Node.js 22 或更高及 pnpm 11.22.0，依次运行 `pnpm install --frozen-lockfile`、`pnpm test` 和 `pnpm pack:dshbundle`。最后一条命令将可安装包写入 `DSHbundle/`。在 DSH 插件管理器导入生成的 `rp-team-dsh-roleplay-team-0.9.0.tgz`，按提示重启。 [0.7.19 历史安装包](https://github.com/ynian2754-droid/rp-agent-team/releases/tag/v0.7.19)
 
-模型偶尔会把工具参数写成不合法的 JSON，比如括号没配对。DSH 默认把这当作这一步失败，那名成员当场结束，团队这一轮也可能随之失败。DSH 的模型服务支持按错误类型重试。把 `MALFORMED_RESPONSE` 加进去以后，写坏的那一步会重新请求一次：失败那次的工具调用一个都不执行，模型也看不到它，只是多花一次请求。
+打开角色聊天，点击输入区的「角色团队」，在「预设」中导入需要的 `.rp-team.json`，应用到指定的聊天后保存。「经历」增强版 0.3.21 和标准版 0.3.19 均需插件 0.9.0 或更高。 [预设下载](https://github.com/ynian2754-droid/rp-agent-team-presets)
+
+也可以导入三成员「社区阅览室 · 协作账本」示例，查看 0.9.0 的知情范围、依据核对、呈现追踪、摘录出处与归档、事务提交配置。「试演 → 检查」根据已保存状态和可选示例交接预览成员收到的记录、依据编号和生效提示词。这一步只读取配置与状态，不调用模型。 [示例文件](../examples/knowledge-ledger-minimal.json) · [作者手册](user-manual.zh-CN.md)
+
+### 可选的宿主模型重试
+
+从 RP Agent Team 0.8.0 起，推演工具参数原样交给 DSH 解析。JSON 末尾多写一个右花括号等格式错误会使当前模型步骤失败，DSH 会丢弃该次响应中的工具调用。从 0.9.3 起，可由预设用成员设置处理该格式错误。需要让宿主也处理未启用成员重试的请求时，可在服务商策略里加 `MALFORMED_RESPONSE`。每次重试增加一次模型请求，额度用尽后，这一步按失败处理。 [成员重试设置](user-manual.zh-CN.md)
 
 在档案的 `dsh-runtime\home\profiles\desktop\cordis.patch.yml` 里，找到 `llm-pi-ai` 条目下要用的服务商，比如 `providers.config-xxxx`，加上：
 
@@ -36,8 +42,6 @@ pnpm check:electron-sqlite
 - 写错的 `retryPolicy` 会让这个条目下所有服务商在启动时不可用，所以改之前先关闭电子爱，改完核对一遍再启动。
 - 电子爱保存模型设置时会保留这一项，只有清除或删除这个服务商才会丢失。
 - 发生重试时，团队轨迹里会出现 `model.retry`。
-
-自行生成插件包时，在插件仓库使用 Node.js 22+ 和 pnpm 11.22.0，执行 `pnpm install --frozen-lockfile`、`pnpm test` 和 `pnpm pack:dshbundle`。包写入 `DSHbundle/`。
 
 ## 从旧环境导入
 
@@ -61,7 +65,7 @@ try {
 .\启动电子爱-v0.3.0.ps1 -UserDataDirectory $newProfile
 ```
 
-若副本里的 `startup-profile.json` 指定了自定义 `userDataPath`，在启动前把该字段改为副本路径。恢复依赖时需保留旧锁文件所引用的本地包。启动后在副本的插件管理器导入 0.7.19 并重启，再核对聊天、队伍配置、变量历史和回执。
+若副本里的 `startup-profile.json` 指定了自定义 `userDataPath`，在启动前把该字段改为副本路径。恢复依赖时需保留旧锁文件所引用的本地包。启动后在副本的插件管理器导入从源码构建的 0.9.0 包并重启，再核对聊天、队伍配置、变量历史和回执。
 
 ### 电子爱 v0.2.20、官方 v0.2.21 或官方 v0.3.0
 
@@ -79,7 +83,7 @@ if ($LASTEXITCODE -ge 8) { throw 'Profile copy failed.' }
 .\启动电子爱-v0.2.21.ps1 -UserDataDirectory $newProfile
 ```
 
-首次启动会迁移数据库。在副本的 DSH 插件管理器导入 0.7.19，恢复插件依赖并按提示重启。验证聊天、队伍配置和变量历史后，从副本继续使用。直接运行启动脚本会进入预装插件的新档案。
+首次启动会迁移数据库。在副本的 DSH 插件管理器导入从源码构建的 0.9.0 包，恢复插件依赖并按提示重启。验证聊天、队伍配置和变量历史后，从副本继续使用。默认启动脚本打开工作区自带的独立档案，已安装的版本可在插件管理器查看。
 
 ### 更早的团队版
 
@@ -91,4 +95,4 @@ if ($LASTEXITCODE -ge 8) { throw 'Profile copy failed.' }
 - 通过 `exportArchive` 生成的 0.5.0 原生归档也可由新 Host 的 `importArchiveWithMapping` 读取。导入前准备对应角色与资源。旧便携归档没有编码当前会话专属设定覆盖，含这类数据时应保留原停机副本。已归档的旧试演通过重新冻结继续使用。
 - 在新资料目录内核对聊天历史、附件、队伍配置与轨迹。续聊、重生成和回退都从新环境执行。卸载使用电子爱的官方插件管理器。恢复旧环境时一同恢复匹配的宿主和数据副本。
 
-实际范围和运行结果见随包的验收记录。
+离线验收覆盖 0.8.0 的交接改造，以及 0.9.0 的声明、示例和预设对照。 [阶段一验收记录](convergence/stage-1-report.md) · [阶段二验收记录](convergence/stage-2-report.md)

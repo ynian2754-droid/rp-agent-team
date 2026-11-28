@@ -1,3 +1,4 @@
+import { extensions } from './extensions/index.mjs'
 import { randomUUID } from 'node:crypto'
 import { searchMemoryRecords, setMemoryRecordActive, updateMemoryRecord } from '../shared/memory.mjs'
 import { teamError } from '../shared/schema.mjs'
@@ -5,12 +6,12 @@ import { teamError } from '../shared/schema.mjs'
 /** Register ACL-scoped memory tools using the same host and caller checks as the Team tools. */
 export function registerMemoryTools({
   agentCtx, defineTool, member, run, stateStore, assertActiveCaller,
-  record, persistRun, captureStateBefore, notifyStateChanged, worldTurn
+  record, persistRun, captureStateBefore, notePresentationAppend, notifyStateChanged, worldTurn, offersTool = () => true
 }) {
   const collections = run.config.memory?.collections ?? []
   if (!collections.length) return () => {}
   const disposers = []
-  const register = definition => disposers.push(agentCtx.tools.register(defineTool({
+  const register = definition => offersTool(definition.name) && disposers.push(agentCtx.tools.register(defineTool({
     ...definition,
     async execute(args, exec) {
       assertActiveCaller(exec.agent)
@@ -50,9 +51,7 @@ export function registerMemoryTools({
     }, output,
     execute: async args => {
       assertStateOutput(member)
-      if (worldTurn && args.collectionId === 'events' && args.record?.source === '用户') {
-        throw teamError('RP_TEAM_WORLD_START_INVALID', 'Register current user stimuli through rp_team_world_start')
-      }
+      extensions.runtime.validateMemoryAppend(run.config, worldTurn, args)
       const collection = requireCollection(collections, args.collectionId)
       const state = readCollection(stateStore, run, member, collection)
       if (!orderedAppend) assertExpectedVersion(args.expectedVersion, state.version)
@@ -62,6 +61,7 @@ export function registerMemoryTools({
       // do not invalidate a new position. The state journal still validates the write.
       const path = pointerJoin(collection.path, String(state.value.length))
       const staged = stageWrite({ stateStore, run, member, collection, path, value: item, captureStateBefore })
+      notePresentationAppend?.(collection.namespace, path, item)
       const current = await finishMutation({ stateStore, run, member, collection, record, persistRun, notifyStateChanged,
         ...staged, operation: orderedAppend ? 'memory.append' : 'memory.add' })
       return { added: true, id: item.id, version: current.version }
@@ -180,7 +180,7 @@ async function finishMutation({ stateStore, run, member, collection, record, per
   return readCollection(stateStore, run, member, collection)
 }
 
-function readCollection(stateStore, run, member, collection) {
+export function readCollection(stateStore, run, member, collection) {
   const result = stateStore.read({
     conversationId: run.conversationId, runId: run.runId, agentId: member.id,
     namespace: collection.namespace, path: collection.path
@@ -214,7 +214,7 @@ function searchVisibleRows(stateStore, run, member, collection, projected, inclu
   return visible
 }
 
-export function createMemoryRecord(value) {
+export function createMemoryRecord(value, identity) {
   if (!isRecord(value)) throw teamError('RP_TEAM_INVALID_REQUEST', 'Memory record must be an object')
   for (const field of ['id', 'createdAt', 'updatedAt']) {
     if (Object.hasOwn(value, field)) throw teamError('RP_TEAM_INVALID_REQUEST', `Memory record ${field} is assigned by the host`)
@@ -230,10 +230,15 @@ export function createMemoryRecord(value) {
     throw teamError('RP_TEAM_INVALID_REQUEST', 'Memory record confidence must be a finite number')
   }
   const clone = cloneJson(value)
-  return { ...clone, id: randomUUID(), createdAt: new Date().toISOString(), active: clone.active ?? true }
+  const { id, createdAt } = identity ?? allocateMemoryRecordIdentity()
+  return { ...clone, id, createdAt, active: clone.active ?? true }
 }
 
-function requireCollection(collections, id) {
+export function allocateMemoryRecordIdentity() {
+  return { id: randomUUID(), createdAt: new Date().toISOString() }
+}
+
+export function requireCollection(collections, id) {
   if (typeof id !== 'string') throw teamError('RP_TEAM_INVALID_REQUEST', 'collectionId is required')
   const collection = collections.find(item => item.id === id)
   if (!collection) throw teamError('RP_TEAM_MEMORY_COLLECTION_NOT_FOUND', `Unknown memory collection ${id}`)

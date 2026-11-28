@@ -1,8 +1,9 @@
+import { compileSubmitParameters, declaresSubmitBatchField, submitParameterSchema } from '../shared/value-schema.mjs'
 import { registerExecutionSession, finishExecutionSession, traceAssociation, observeStatePath } from './execution-trace.mjs'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { extensions } from './extensions/index.mjs'
 import {
   applySavedRunFields, conversationTraceDirectory as conversationTraceDirectoryPath, fingerprint, manualSelectionPath,
   persistedRunValue, readOptionalJson, readRunRecordFile,
@@ -17,24 +18,19 @@ import {
 } from './run-state.mjs'
 import { TeamConfigStore } from './config-store.mjs'
 import { StateStore, describeStateToolAccess, projectStateValueForAgent } from './state-store.mjs'
-import { normalizeSimulationSubmitStream, simulationParameters, simulationTargets } from './lived-history-simulation.mjs'
-import { restoreSimulationGroundRefs, simulationGroundChoiceIds } from './lived-history-sim-evidence.mjs'
-import { finishSingleGroupClerk } from './lived-history-clerk-turn.mjs'
-import { prepareLivedHistoryWorldClose, prepareLivedHistoryWorldStart, prepareLivedHistoryWorldSubmission,
-  validateLivedHistoryWorldBackground } from './lived-history-world-turn.mjs'
 import { createScheduler } from './scheduler.mjs'
-import { createCommunication, parallelDraftReviewPeer } from './communication.mjs'
+import { createCommunication, mergedGroupVerdict } from './communication.mjs'
+import { parsePointer, readPath } from './handoff-refs.mjs'
+import { bindWriterPresentation, collectPresentationCandidates, presentationTarget, validatePresentationProof } from './presentation-ledger.mjs'
+import { materializeSubmitBatch, prepareSubmitBatch } from './submit-batch.mjs'
+import { captureProvenanceState } from './provenance.mjs'
+import { compileCitationChoices, evaluateCitations } from './citations.mjs'
 import { buildAgentContext, draftVisibleTo } from './context-policy.mjs'
-import { actualTokenUsage, createTrace, recordTrace, traceSummary } from './trace.mjs'
+import { actualTokenUsage, createTrace, measureModelStream, recordTrace, traceSummary } from './trace.mjs'
 import { disposeRegisteredAgentPresets, resolveAgentModel, resolveAgentPreset, restoreRegisteredAgentPreset, validateAgentModelRoutes } from './agent-composition.mjs'
 import { registerTeamTools } from './team-tools.mjs'
 import { registerMemoryTools } from './memory-tools.mjs'
-import { enforceSimulationReview, validateScopedReviewVerdict, validateSimulationEvidence } from './lived-history-review.mjs'
-import { bindWriterPresentation, publicationLedgerTargets, resolveDraftPassageProofs, validateDraftPresentation, worldPublicationOutcomes,
-  writerPresentationCandidates } from './lived-history-publication.mjs'
-import { createChronicleSource, chronicleTargets } from './lived-history-chronicle.mjs'
 import { registerContextTools } from './context-tools.mjs'
-import { buildLivedHistoryPack, livedHistoryPackLog } from './lived-history-pack.mjs'
 import { resolveAuthorParameters } from '../shared/author-parameters.mjs'
 import {
   committedTriggerCooldowns, createTriggerTracker, latestCommittedStateCheckpoint, stateChangesFromCheckpoint
@@ -42,7 +38,7 @@ import {
 import { assertBudgetedRunDispatchable, createRunBudget, isBudgetedTeamRequest, requestOrigin } from './run-budget.mjs'
 import {
   childPolicy, childPrompt,
-  conditionState, createChildContextData, makeSources
+  conditionState, createChildContextData, makeSources, selectedPublishedSources
 } from './agent-context.mjs'
 import {
   CAPABILITIES, capabilityAvailableInSnapshot,
@@ -53,12 +49,18 @@ import { setPointerValue, stableJson } from './context-world-adapter.mjs'
 import { evaluateCondition, migrateV1ToV2, normalizeTeamConfig, parsePreset } from '../shared/schema.mjs'
 import { createTeamDeliveryAdapter, TEAM_DELIVERY_MODEL, TEAM_DELIVERY_PROVIDER } from './delivery-adapter.mjs'
 import { activeUserInputIds, isAppendedSurfaceEvent, isOwnedSettledNotice, matchesRunInputMessage, readSessionEvents, sumTokenSamplesForSessions } from './session-event-policy.mjs'
+import { malformedToolCall, repairToolArguments } from './submit-repair.mjs'
 
 const TOOL_GROUP = 'rp-team'
+// Host text written for a coding assistant: how to present files, where the harness source lives, and the file sandbox,
+// approval and delegation rules for native tools. A team member has only the team tools, so none of it applies.
+// The host restores a context it marks as required, such as the working directory.
+const codingSections = new Set(['ui:deliverable-file-references', 'harness:source', 'app:web-surface'])
+const codingContexts = new Set(['harness:source', 'app:web-surface', 'sandbox:policy', 'approval:policy', 'subagent:delegation'])
 
 /** Native DSH supplies Sessions and model/tool composition; this module owns roster policy and publication. */
 export function createRpAgentTeam(ctx, dependencies) {
-  const { defineTool, parseYaml, stringifyYaml, scopeOf, createScope, LlmAdapter } = dependencies
+  const { defineTool, parseYaml, stringifyYaml, scopeOf, createScope, LlmAdapter, allocateChildSessionId = randomUUID } = dependencies
   const store = new TeamConfigStore()
   const stateStore = new StateStore()
   const runs = new Map()
@@ -67,7 +69,10 @@ export function createRpAgentTeam(ctx, dependencies) {
   const bindingsBySession = new Map()
   const bindingsByConversation = new Map()
   const childBindings = new Map()
+  const runtimeExtension = extensions.runtime.createRuntimeExtension({ stateStore, agentById, record, stageInternalWrites,
+    submitInternal, assertInternalAuthority, requestWithPublication, sessionMessage, assistantText, childBindings })
   const budgetedRequestOrigins = new WeakMap()
+  const timedRequestOrigins = new WeakSet()
   const controllers = new Map()
   const pendingRetry = new Map()
   const manualSelections = new Map()
@@ -225,6 +230,7 @@ export function createRpAgentTeam(ctx, dependencies) {
     if (installed) return uninstallNativeHooks
     installed = true
     const disposers = [
+      ctx.get?.('eleckoiConversationLifecycle')?.registerLocalDeliveryRoute?.(TEAM_DELIVERY_PROVIDER, TEAM_DELIVERY_MODEL),
       ctx.on('agent/created', async ({ agent }) => await installAgentScope(agent)),
       ctx.on('agent/disposed', ({ agent }) => disposeAgentScope(agent?.session?.id ?? agent?.id)),
       ctx.on('agent/prepare-step', prepareAgentModel),
@@ -233,15 +239,7 @@ export function createRpAgentTeam(ctx, dependencies) {
       ctx.on('llm/stream', (options, next) => {
         const run = runForSession(options?.sessionId)
         if (run) captureModelInput(run, options)
-        const stream = guardTeamModelRequest(options, next)
-        const binding = childBindings.get(String(options?.sessionId ?? ''))
-        const member = binding?.simulation && run && agentById(run.config, binding.agentId)
-        if ((!member?.execution?.livedHistoryTypedSimulation && !binding?.simulationSubmitParameters) ||
-          ['session-title', 'compaction'].includes(options?.purpose)) return stream
-        return normalizeSimulationSubmitStream(stream, { signal: options.signal, parameters: binding.simulationSubmitParameters, onRepair: () => {
-          record(run, { type: 'simulation.arguments_repaired', agentId: member.id, data: { sessionId: binding.sessionId } })
-          persistRun(run)
-        } })
+        return guardTeamModelRequest(options, () => timeMemberRequest(run, options, next))
       })
     ]
     uninstallNativeHooks = () => {
@@ -389,9 +387,7 @@ export function createRpAgentTeam(ctx, dependencies) {
     const rootRunId = activeRunBySession.get(parentSessionId)
     if (rootRunId) {
       run = runs.get(rootRunId)
-      const row = nativeMember(parentSessionId, sessionId)
-      const pending = row && pendingChildFor(run, row.description)
-      if (pending && bindPendingChild(run, pending.marker, sessionId, row.name)) childBinding = childBindings.get(sessionId)
+      childBinding = bindPendingChild(run, sessionId)
       if (childBinding) binding = run.sessionBindings.get(sessionId)
     } else {
       const parent = [...runs.values()].map(candidate => [candidate, candidate.sessionOwners?.get(parentSessionId)]).find(([, owner]) => owner)
@@ -416,10 +412,8 @@ export function createRpAgentTeam(ctx, dependencies) {
       const scheduled = Boolean(childBinding)
       entry.owner = { runId: run.runId, agentId: member.id, scheduled, sessionId }
       if (scheduled) {
-        // Team's native spawn request has no preset field. Select through the
-        // public registry while the new child Session is still blank; this
-        // persists the actual composition used by the first prompt and by any
-        // later cold resume. `composeFrom` already joined the inherited preset.
+        // Select through the public registry before the first child request,
+        // persisting the composition used by this request and cold resumes.
         const presetId = childBinding.presetId
         if (presetId && ctx.agentPresets.composedPreset(agent.ctx) !== presetId) {
           await ctx.agentPresets.select(agent, presetId)
@@ -429,11 +423,27 @@ export function createRpAgentTeam(ctx, dependencies) {
           order: agentCtx.systemPrompt.getSectionOrder('TEAM_POLICY'),
           text: childPolicy(member, run, binding.activation, run.pendingChildren)
         }))
+        // The host's file-reference guidance is written for a coding assistant; a team member never presents files.
+        disposers.push(agentCtx.on('system-prompt/assemble', async (_assembly, _context, next) => {
+          const assembly = await next()
+          return Array.isArray(assembly?.sections)
+            ? { ...assembly, sections: assembly.sections.filter(section => !codingSections.has(section.name)),
+              ...(Array.isArray(assembly.contexts)
+                ? { contexts: assembly.contexts.filter(context => !codingContexts.has(context.name)) } : {}) }
+            : assembly
+        }))
         disposers.push(registerTools(agentCtx, member, run, sessionId))
-        const review = member.execution.recoverSkippedDraftReview && member.id === run.outputAgentId
-          && member.outputAuthority.internal && member.outputAuthority.user && member.communication.handoffs?.find(rule =>
-            rule.id === 'check-draft' && rule.mode === 'await' && rule.autoPublish && rule.scopedReview && rule.compactReview === 'draft')
-        if (review) disposers.push(agentCtx.on('agent/turn-stopping', event => recoverSkippedDraftReview(run, member, childBinding, review, event)))
+        // One listener fixes the order: a restored submission first, then a model retry, then DSH's own handling.
+        const retries = member.execution.malformedRetries
+        const repairs = member.execution.bracketRepair && Boolean(childBinding?.simulation || childBinding?.scopedReview || childBinding?.chronicle)
+        if (retries || repairs) {
+          disposers.push(agentCtx.on('agent/request-error', (event, next) => {
+            const retry = () => retries ? retryMalformedResponse(run, childBinding, retries, event, next) : next()
+            return repairs ? repairMalformedSubmission(run, childBinding, event, retry) : retry()
+          }, { prepend: true }))
+        }
+        const review = extensions.runtime.chooseRecoveryReview(run, member)
+        if (review) disposers.push(agentCtx.on('agent/turn-stopping', event => runtimeExtension.recoverDraftReview(run, member, childBinding, review, event)))
       }
       const submitOnly = childBinding?.simulation || childBinding?.scopedReview || childBinding?.chronicle
       disposers.push(await restrictAgentCapabilities(agentCtx, member, run, agent.session.header ?? {}, scheduled, submitOnly))
@@ -498,7 +508,7 @@ export function createRpAgentTeam(ctx, dependencies) {
         characterId: details.metadata?.characterId ?? details.metadata?.character?.id ?? '',
         characterName: details.metadata?.characterName ?? details.metadata?.character?.name ?? '',
         persona: structuredClone(details.metadata?.characterPersona ?? details.metadata?.persona ?? {}),
-        history, currentUserInput: currentInput, settingLibrary: runtimeSettingLibrary
+        history: withProductOpening(history, details), currentUserInput: currentInput, settingLibrary: runtimeSettingLibrary
       },
       attachments: content.filter(part => part?.type === 'image' || part?.type === 'file').map(part => structuredClone(part)),
       inputSource: inputMessage?.source,
@@ -631,6 +641,7 @@ export function createRpAgentTeam(ctx, dependencies) {
     run.preservedStateWrites = []
     run.pendingPrepared = null
     run.pendingChildren = new Map()
+    run.childActivations = new Set()
     run.childSessionIds = []
     run.publicationFinalized = false
     run.scheduler = null
@@ -688,19 +699,10 @@ export function createRpAgentTeam(ctx, dependencies) {
     run.initialStateChanges = initialStateChanges(run)
     run.communication = createCommunication(run.config, {
       run,
-      onWriterPresentation: ({ writer, world, draft, presentation }) =>
-        bindWriterPresentation(writerPresentationCandidates(run, writer, stateStore, world), draft, presentation),
-      onMaterialPack: ({ from, to, executionId, data }) => {
-        const source = [...run.pendingChildren.values()].find(child => child.agentId === from && child.executionId === executionId)?.packSource
-        if (!source) throw teamError('RP_TEAM_MATERIAL_PACK_INVALID', 'This activation does not own a material selection')
-        const rows = run.handoffRequests.filter(row => row.sourceExecutionId === executionId && row.materialPack)
-        const execution = agentById(run.config, to)?.execution
-        const pack = buildLivedHistoryPack(source, data, rows, {
-          groundRefs: execution?.livedHistoryGroundRefs === true, groundChoices: execution?.livedHistoryGroundChoices === true
-        })
-        if (to !== `sim-${pack.slot}`) throw teamError('RP_TEAM_MATERIAL_PACK_INVALID', 'Material slot does not match its target')
-        return pack
-      },
+      onWriterPresentation: input => runtimeExtension.prepareWriterPresentation(input, run),
+      onPresentationRequest: genericPresentationPolicy(run) ? input => capturePresentationRequest(run, input) : undefined,
+      onMaterialPack: input => runtimeExtension.createMaterialPack(run, input),
+      onPrepareRequest: input => runtimeExtension.prepareRequest(run, input),
       onRequest: async activation => run.scheduler?.requestActivation(activation),
       onMessage: async message => run.scheduler?.notifyMessage(message),
       onAwait: ({ from, requestId, promise }) => run.scheduler.waitForHandoff({ agentId: from, requestId, promise }),
@@ -741,6 +743,17 @@ export function createRpAgentTeam(ctx, dependencies) {
     record(run, { type: 'run.started', data: { configRevision: run.configRevision, outputAgentId: run.outputAgentId, categories: [] } })
     persistRun(run)
     return run
+  }
+
+  // The reader need not wait for background members. An output agent whose only trigger is the turn itself cannot be
+  // activated again, so the body it staged is final once its activation completes; the turn still commits as a whole later.
+  function releasePublishedBody(run) {
+    if (!run.releaseBody || run.bodyReleased || !run.publication?.body) return
+    const output = agentById(run.config, run.outputAgentId)
+    if (!output.triggers.length || !output.triggers.every(trigger => trigger.type === 'always')) return
+    run.bodyReleased = true
+    record(run, { type: 'publication.body_released', agentId: run.outputAgentId, data: { bodyCharacters: run.publication.body.length } })
+    run.releaseBody(run.publication.body)
   }
 
   async function executeSchedule(run) {
@@ -790,6 +803,7 @@ export function createRpAgentTeam(ctx, dependencies) {
           agentId: agent.id, executionId: activation.executionId ?? `${run.runId}:${agent.id}:${activation.activationNo}`,
           status, error, requestId: activation.requestId
         })
+        if (agent.id === run.outputAgentId && status === 'complete') releasePublishedBody(run)
       }
     })
     run.schedulerPromise = run.scheduler.run().then(async status => {
@@ -1067,6 +1081,27 @@ export function createRpAgentTeam(ctx, dependencies) {
     return runId ? runs.get(String(runId)) : undefined
   }
 
+  function timeMemberRequest(run, options, next) {
+    if (!run || !isBudgetedTeamRequest(run, options, TEAM_DELIVERY_PROVIDER)) return next()
+    const sessionId = String(options?.sessionId ?? '')
+    const binding = childBindings.get(sessionId) ?? run.sessionOwners?.get(sessionId)
+    const origin = requestOrigin(options)
+    if (!binding || timedRequestOrigins.has(origin)) return next()
+    const stepInfo = latestStepBySession.get(sessionId)
+    const turn = options.turn ?? stepInfo?.turn
+    const step = options.step ?? stepInfo?.step
+    const previous = binding.lastTimedRequest
+    const attempt = previous && previous.turn === turn && previous.step === step ? previous.attempt + 1 : 1
+    binding.lastTimedRequest = { turn, step, attempt }
+    const { agentId, executionId } = binding
+    timedRequestOrigins.add(origin)
+    return measureModelStream(next, metrics => {
+      timedRequestOrigins.delete(origin)
+      record(run, { type: 'model.timing', agentId, data: { agentId, executionId, turn, step, attempt, ...metrics } })
+      persistRunSoon(run)
+    }, () => timedRequestOrigins.delete(origin), options.signal)
+  }
+
   function captureModelInput(run, options) {
     const sessionId = String(options?.sessionId ?? '')
     if (!sessionId || !Array.isArray(options?.messages)) return
@@ -1139,7 +1174,7 @@ export function createRpAgentTeam(ctx, dependencies) {
     return value === undefined ? { known: true, present: false } : { known: true, present: true, value: structuredClone(value) }
   }
 
-  async function deliverScheduledRun(options) {
+  async function deliverScheduledRun(options, releaseBody) {
     const sessionId = String(options.sessionId ?? '')
     let runId = activeRunBySession.get(sessionId)
     let run = runId ? runs.get(runId) : undefined
@@ -1203,6 +1238,7 @@ export function createRpAgentTeam(ctx, dependencies) {
     }
     if (!run || run.phase !== 'working') throw teamError('RP_TEAM_RUN_NOT_ACTIVE', 'No active Team run owns this local delivery request')
     run.rootSignal = options.signal
+    run.releaseBody = releaseBody
     if (!run.deliveryPromise) {
       const signal = options.signal
       const controller = controllers.get(run.runId)
@@ -1263,7 +1299,8 @@ export function createRpAgentTeam(ctx, dependencies) {
     if (!root) throw teamError('RP_TEAM_ROOT_NOT_READY', 'Root DSH Session is not registered before scheduling')
     // The root request is temporarily routed through rp-team-local. Member models
     // inherit the frozen product model captured before that per-turn override.
-    const route = await resolveAgentModel(agent, run.modelSnapshot, ctx.llm)
+    const route = await resolveAgentModel(agent, run.modelSnapshot, ctx.llm, data =>
+      record(run, { type: 'model.parameter_ignored', agentId: agent.id, data }))
     const presetId = await resolveAgentPreset({
       agent, parentPresetId: run.destinationSnapshot.mountedPresetId, model: route, llm: ctx.llm,
       agentPresets: ctx.agentPresets, parseYaml, cache: registeredPresets,
@@ -1272,43 +1309,66 @@ export function createRpAgentTeam(ctx, dependencies) {
     const allowedGroups = allowedGroupsForAgent(agent, run.rootAvailableGroups, run.productDisabledGroups)
     const activationKey = fingerprint(`${run.runId}\u0000${agent.id}`).slice(0, 24)
     const marker = `rp-agent-team-activation:${activationKey}:${activationNo}`
+    const childSessionId = allocateChildSessionId()
     const childData = createChildContextData({ run, agent, stateStore, activation })
-    const chroniclePhase = agent.execution.livedHistoryPhase
-    const chronicleSource = ['chronicle', 'chronicleProvenance'].includes(chroniclePhase)
-      ? createChronicleSource({ run, agent, stateStore }) : undefined
-    if (chronicleSource) {
-      childData.agentContext.sources.chronicle_material = chronicleSource.context
-      if (chroniclePhase === 'chronicleProvenance') chronicleSource.publishedSources = childData.chronicleSources ?? []
+    const chronicleSource = runtimeExtension.attachChronicleContext(run, agent, childData)
+    const request = !activation.resumeFromRequestId && run.communication.getRequest(activation.requestId)
+    const handoff = submissionHandoff(run, agent, request)
+    const provenance = request ? handoff?.provenance : agent.execution.provenance
+    const schema = request ? submitParameterSchema(handoff) : agent.execution.submitSchema
+    let provenanceBinding
+    if (provenance && (declaresSubmitBatchField(schema, 'writes') || declaresSubmitBatchField(schema, 'appends'))) {
+      const sources = childData.chronicleSources ?? selectedPublishedSources(childData.agentContext)
+      if (childData.chronicleSources === undefined) {
+        childData.agentContext.sources.published_sources = sources
+        childData.agentContext.categories.push('published_sources')
+      }
+      provenanceBinding = { policy: provenance, sources, state: captureProvenanceState({ policy: provenance, stateStore, run, member: agent }) }
     }
     const simulation = run.communication.getRequest(activation.requestId)?.simulation === true
-    run.pendingChildren.set(marker, {
-      marker, agentId: agent.id, activationNo, activation, route, presetId,
+    const pending = {
+      marker, childSessionId, agentId: agent.id, activationNo, activation, route, presetId,
       activationState: childData.activationState,
       activationVersions: childData.activationVersions,
-      rootGroups: run.rootAvailableGroups, allowedGroups, simulation, chronicleSource, ...childData
-    })
-    const waiter = deferred()
-    // A native child may finish while spawnTeammate is still resolving.
-    void waiter.promise.catch(() => {})
-    run.pendingChildren.get(marker).waiter = waiter
+      rootGroups: run.rootAvailableGroups, allowedGroups, simulation, chronicleSource, provenanceBinding, ...childData,
+      waiter: deferred()
+    }
+    run.pendingChildren.set(marker, pending)
+    // The native child may finish before startActivation resolves.
+    void pending.waiter.promise.catch(() => {})
     const prompt = childPrompt(agent, run, childData.agentContext, activationNo, run.pendingChildren)
     for (const attachment of childData.attachments) prompt.push(attachment)
     record(run, { type: 'context.selected', agentId: agent.id, data: { categories: childData.agentContext.categories } })
     persistRun(run)
     try {
-      const created = await ctx.agentTeams.spawnTeammate(root, {
+      const created = await ctx.subagents.startActivation({
+        childId: childSessionId,
         name: `rp-${activationKey}-${activationNo}`,
-        description: `${marker} | ${agent.description || agent.name}`,
+        label: (agent.description || agent.name).slice(0, 200),
+        parent: root,
         prompt,
-        context: 'fresh',
         provider: 'spawn',
+        delivery: 'caller',
         signal
       })
-      const childSessionId = String(created.member.id)
-      bindPendingChild(run, marker, childSessionId, created.member.name)
-      const result = await waitForActivation(waiter, signal)
+      run.childActivations.add(created)
+      const release = () => run.childActivations.delete(created)
+      void created.result.then(result => {
+        release()
+        // A submission the host restored ends a turn that DSH reports as failed; that activation is complete.
+        if (pending.repairedSubmission) pending.waiter.resolve({ sessionId: childSessionId })
+        else if (!pending.nativeTurnEnded) {
+          pending.waiter.reject(teamError('RP_TEAM_NATIVE_TURN_MISSING',
+            `Native child settled (${result.stopReason}) before its turn-end event was observed`))
+        }
+      }, error => {
+        release()
+        if (pending.repairedSubmission) pending.waiter.resolve({ sessionId: childSessionId })
+        else pending.waiter.reject(error)
+      })
+      const result = await waitForActivation(pending.waiter, signal)
       if (result?.error) throw result.error
-      const executionId = run.pendingChildren.get(marker)?.executionId
+      const executionId = pending.executionId
       activation.executionId = executionId
       if (activation.requestId && run.communication.getRequest(activation.requestId)?.mode !== 'notify') {
         activation.terminalResult = handoffTerminalResult(run, agent.id, executionId,
@@ -1325,12 +1385,8 @@ export function createRpAgentTeam(ctx, dependencies) {
       throw error
     } finally {
       run.pendingChildren.delete(marker)
-      const binding = [...run.sessionBindings.entries()].find(([, value]) => value.agentId === agent.id && value.activation === activationNo)
-      if (binding) {
-        const sessionId = binding[0]
-        childBindings.delete(sessionId)
-        unbindAgentSession(run, sessionId)
-      }
+      childBindings.delete(childSessionId)
+      unbindAgentSession(run, childSessionId)
       persistRun(run)
     }
   }
@@ -1350,11 +1406,11 @@ export function createRpAgentTeam(ctx, dependencies) {
     }
   }
 
-  function bindPendingChild(run, marker, sessionId, name) {
-    const pending = run.pendingChildren.get(marker)
-    if (!pending) return false
-    const session = String(sessionId)
-    if (run.sessionBindings.has(session)) return true
+  function bindPendingChild(run, session) {
+    const existing = childBindings.get(session)
+    if (existing) return existing
+    const pending = [...run.pendingChildren.values()].find(child => child.childSessionId === session)
+    if (!pending) return undefined
     bindAgentSession(run, pending.agentId, session, pending.activationNo)
     const execution = registerExecutionSession(run, { agentId: pending.agentId, activation: pending.activationNo,
       sessionId: session, parentSessionId: run.rootSessionId, depth: pending.activation.depth })
@@ -1365,20 +1421,20 @@ export function createRpAgentTeam(ctx, dependencies) {
         .catch(error => run.communication?.failTarget({ requestId: pending.activation.requestId,
           targetExecutionId: execution.executionId, error, targetComplete: true }))
     }
-    pending.sessionId = session
     const binding = {
       runId: run.runId, agentId: pending.agentId, activation: pending.activationNo,
       executionId: execution.executionId, depth: pending.activation.depth,
       // The handoff this execution answers; a resumed requester carries the request it made, not one it answers.
       ...(pending.activation.requestId && !pending.activation.resumeFromRequestId ? { requestId: pending.activation.requestId } : {}),
-      sessionId: session, marker, name, simulation: pending.simulation, scopedReview: pending.scopedReview,
-      chronicle: Boolean(pending.chronicleSource), route: structuredClone(pending.route), presetId: pending.presetId
+      sessionId: session, marker: pending.marker, simulation: pending.simulation, scopedReview: pending.scopedReview,
+      chronicle: Boolean(pending.chronicleSource), provenanceBinding: pending.provenanceBinding,
+      route: structuredClone(pending.route), presetId: pending.presetId
     }
     if (!run.childSessionIds.includes(session)) run.childSessionIds.push(session)
     childBindings.set(session, binding)
     pending.waiter?.bind?.(session)
     persistRun(run)
-    return true
+    return binding
   }
 
   function onSessionEvent(session, event) {
@@ -1448,9 +1504,7 @@ export function createRpAgentTeam(ctx, dependencies) {
     if (!binding) {
       const rootId = String(session?.header?.parentSession ?? session?.parentSessionId ?? session?.parentAgent?.session?.id ?? '')
       const run = runs.get(activeRunBySession.get(rootId))
-      const row = run && nativeMember(rootId, sessionId)
-      const pending = row && pendingChildFor(run, row.description)
-      if (pending && bindPendingChild(run, pending.marker, sessionId, row.name)) binding = childBindings.get(sessionId)
+      if (run) binding = bindPendingChild(run, sessionId)
     }
     const scheduledBinding = childBindings.get(sessionId)
     if (!binding) {
@@ -1477,22 +1531,29 @@ export function createRpAgentTeam(ctx, dependencies) {
       } })
       persistRun(run)
     }
+    // DSH ends a turn whose malformed submission the host restored with the original error; the submission stands.
+    const repaired = Boolean(childBindings.get(sessionId)?.repairedSubmission)
     if (event.type === 'turn/end') {
       latestStepBySession.delete(sessionId)
-      finishExecutionSession(run, sessionId, event.data?.reason?.kind === 'aborted' ? 'cancelled' : childTurnEndError(event.data ?? {}) ? 'failed' : 'complete', event.seq)
+      finishExecutionSession(run, sessionId, event.data?.reason?.kind === 'aborted' ? 'cancelled'
+        : !repaired && childTurnEndError(event.data ?? {}) ? 'failed' : 'complete', event.seq)
       persistRun(run)
     }
     if (event.type === 'turn/end' && scheduledBinding) {
       const data = event.data ?? {}
-      const failure = childTurnEndError(data)
+      const failure = repaired ? undefined : childTurnEndError(data)
       binding.pendingTurnEnd = true
       record(run, {
         type: failure ? 'activation.native_failed' : 'activation.native_completed', agentId: binding.agentId,
-        data: { activation: binding.activation, seq: event.seq, ...(data.reason?.kind ? { reason: data.reason.kind } : {}) }
+        data: { activation: binding.activation, seq: event.seq, ...(data.reason?.kind ? { reason: data.reason.kind } : {}),
+          ...(repaired ? { repaired: true } : {}) }
       })
       const pending = run.pendingChildren.get(binding.marker)
-      if (failure) pending?.waiter?.reject?.(failure)
-      else pending?.waiter?.resolve?.({ sessionId, seq: event.seq, turn: data.turn })
+      if (pending) {
+        pending.nativeTurnEnded = true
+        if (failure) pending.waiter.reject(failure)
+        else pending.waiter.resolve({ sessionId, seq: event.seq, turn: data.turn })
+      }
       persistRun(run)
     }
   }
@@ -1590,8 +1651,8 @@ export function createRpAgentTeam(ctx, dependencies) {
     }
     const reason = new Error('Cancelled from RP Team controls')
     controllers.get(run.runId)?.abort(reason.message)
-    await run.communication?.cancelAll(reason)
     interruptChildren(run)
+    await run.communication?.cancelAll(reason)
     const root = mayCancelRoot(run) ? ctx.agents?.get(run.rootSessionId) : undefined
     root?.cancel({ kind: 'user' })
     const pending = [run.deliveryPromise, run.schedulerPromise].filter(Boolean)
@@ -1619,7 +1680,7 @@ export function createRpAgentTeam(ctx, dependencies) {
     const root = ctx.agents.get(run.rootSessionId)
     if (!binding || !root) return
     try {
-      ctx.agentTeams.interrupt(root, binding.name)
+      ctx.subagents.interrupt(binding.sessionId, { kind: 'ancestor', agent: root })
     } catch {
       return // The child may have ended while the timeout was being recorded.
     }
@@ -1631,16 +1692,12 @@ export function createRpAgentTeam(ctx, dependencies) {
     if (!root) return
     for (const binding of childBindings.values()) {
       if (binding.runId !== run.runId) continue
-      try { ctx.agentTeams.interrupt(root, binding.name) } catch { /* A native turn may already have ended. */ }
+      try { ctx.subagents.interrupt(binding.sessionId, { kind: 'ancestor', agent: root }) } catch { /* A native turn may already have ended. */ }
     }
   }
 
   async function drainContinuableChildren(run) {
-    const root = ctx.agents.get(run.rootSessionId)
-    if (root) {
-      const ids = [...new Set(run.childSessionIds ?? [])]
-      if (ids.length) await ctx.subagents.drainChildren(root, ids)
-    }
+    await Promise.all([...(run.childActivations ?? [])].map(activation => activation.dispose()))
   }
 
   async function settlePendingReceipt(run) {
@@ -1700,36 +1757,84 @@ export function createRpAgentTeam(ctx, dependencies) {
     return receipt
   }
 
-  function finishMaterialPack(run, member, binding, data) {
-    const source = run.pendingChildren.get(binding?.marker)?.packSource
-    if (!source) return
-    const rows = run.handoffRequests.filter(row => row.sourceExecutionId === binding.executionId && row.materialPack)
-    const update = livedHistoryPackLog(source, rows, data?.relays ?? 0)
-    if (!update) return
-    const target = { conversationId: run.conversationId, runId: run.runId, agentId: member.id, ...update }
-    const before = observeStatePath(stateStore, run, target.namespace, target.path)
-    stateStore.write(target)
-    run.stateTransaction = stateStore.status({ conversationId: run.conversationId, runId: run.runId })
-    record(run, { type: 'state.operation', agentId: member.id, data: {
-      namespace: target.namespace, path: target.path, operation: 'write',
-      version: stateStore.version(target).version, ...before, after: target.value, valuesRecorded: true
-    } })
+  function submissionHandoff(run, member, request) {
+    const sender = request && run.config.agents.find(agent => agent.id === request.from)
+    return sender?.communication.handoffs?.find(rule => rule.id === request.handoffId && rule.to === member.id)
+  }
+
+  function retryMalformedResponse(run, binding, limit, { agent, turn, step, failure, signal }, next) {
+    const { sessionId, executionId, agentId } = binding
+    const controller = controllers.get(run.runId)
+    const current = latestStepBySession.get(sessionId)
+    if (failure?.code !== 'MALFORMED_RESPONSE' || current?.turn !== turn || current?.step !== step
+      || run.phase !== 'working' || binding.pendingTurnEnd || run.publication
+      || childBindings.get(sessionId) !== binding || String(agent?.session?.id) !== sessionId
+      || !controller || controller.signal.aborted || signal?.aborted) return next()
+
+    // DSH has discarded the attempt's tool calls. A same-step retry keeps earlier accepted results.
+    const attempt = (binding.malformedAttempts ?? 0) + 1
+    binding.malformedAttempts = attempt
+    const exhausted = attempt > limit
+    record(run, { type: exhausted ? 'activation.malformed_retry_exhausted' : 'activation.malformed_retry', agentId,
+      data: { agentId, executionId, turn, step, attempt, code: failure.code } })
+    persistRun(run)
+    // An exhausted waterfall leaves the original LlmError for the native turn to report.
+    return exhausted ? undefined : { kind: 'retry' }
+  }
+
+  /**
+   * A submit-only member's malformed rp_team_submit_internal call: when one closing bracket restored in exactly one way
+   * gives arguments the tool accepts, submit them through the tool. A rejection leaves the failure to later listeners.
+   */
+  async function repairMalformedSubmission(run, binding, { agent, turn, step, failure, signal }, next) {
+    const { sessionId, executionId, agentId } = binding
+    const call = failure?.code === 'MALFORMED_RESPONSE' ? malformedToolCall(failure.message) : undefined
+    if (!call || call.tool !== 'rp_team_submit_internal' || !binding.submitTool || binding.repairedSubmission
+      || binding.pendingTurnEnd || childBindings.get(sessionId) !== binding || String(agent?.session?.id) !== sessionId
+      || signal?.aborted || controllers.get(run.runId)?.signal.aborted) return next()
+    const base = { agentId, executionId, turn, step, length: call.args.length }
+    const repair = repairToolArguments(call.args, binding.submitTool.parameters)
+    if (!repair.value) {
+      record(run, { type: 'activation.submit_repair_skipped', agentId, data: { ...base, reason: repair.reason, candidates: repair.candidates } })
+      persistRun(run)
+      return next()
+    }
+    try {
+      // DSH ends this turn itself; concludeTurn only lets the submission seal its result as a model call would.
+      await binding.submitTool.execute(repair.value, { agent, concludeTurn() {} })
+    } catch (error) {
+      record(run, { type: 'activation.submit_repair_skipped', agentId, data: {
+        ...base, reason: 'rejected', candidates: 1, ...(error?.code ? { code: error.code } : {})
+      } })
+      persistRun(run)
+      return next()
+    }
+    binding.repairedSubmission = { kind: repair.kind, at: repair.at }
+    const pending = run.pendingChildren.get(binding.marker)
+    if (pending) pending.repairedSubmission = true
+    record(run, { type: 'activation.submit_repaired', agentId, data: { ...base, kind: repair.kind, at: repair.at } })
+    persistRun(run)
+    return undefined
   }
 
   function registerTools(agentCtx, member, run, sessionId) {
     const binding = childBindings.get(String(sessionId))
     const { simulation, scopedReview, chronicle } = binding ?? {}
-    const incoming = scopedReview === 'draft' && run.communication.getRequest(binding.requestId)
-    if (simulation && member.execution.livedHistoryGroundChoices) {
-      const request = run.communication.getRequest(binding.requestId)
-      const choices = simulationGroundChoiceIds(request?.request.data)
-      if (choices.length) binding.simulationSubmitParameters = simulationParameters(choices)
+    const request = binding?.requestId && run.communication.getRequest(binding.requestId)
+    const handoff = submissionHandoff(run, member, request)
+    const submissionSchema = request ? submitParameterSchema(handoff) : member.execution.submitSchema
+    const citation = request && run.communication.citationBindingFor(request.requestId)
+    const compiledSubmission = submissionSchema && compileSubmitParameters(submissionSchema)
+    const submissionParameters = citation ? compileCitationChoices(compiledSubmission, citation.options, citation.catalog) : compiledSubmission
+    if (binding) {
+      binding.submissionSchema = submissionSchema
+      binding.submissionParameters = submissionParameters
     }
-    const packSource = run.pendingChildren.get(binding?.marker)?.packSource
-    const singleGroup = member.execution.livedHistorySingleGroup && packSource?.present.length === 1
-    const worldTurn = member.execution.livedHistoryWorldTurn && run.communication.getRequest(binding?.requestId)?.request.data?.mode === '裁定'
+    const { packSource, singleGroup, worldTurn, directDraftReview, writerPresentationReview, writerPresentation, offered } =
+      extensions.runtime.prepareToolActivation(run, member, binding)
     const args = {
-      agentCtx, defineTool, member, run, stateStore, simulation, simulationSubmitParameters: binding?.simulationSubmitParameters, scopedReview, chronicle,
+      offersTool: name => !offered || offered.has(name),
+      agentCtx, defineTool, member, run, stateStore, simulation, submissionParameters, simulationSubmitParameters: binding?.simulationSubmitParameters, scopedReview, chronicle,
       assertActiveCaller: agent => assertActiveCaller(agent, run, member, sessionId),
       assertInternalAuthority: () => assertInternalAuthority(member),
       requestDepth: agent => childBindings.get(String(agent?.session?.id))?.depth ?? 0,
@@ -1739,106 +1844,22 @@ export function createRpAgentTeam(ctx, dependencies) {
       submitInternal: (args, exec) => submitInternal(run, member, args, exec),
       publish: (args, exec) => publishFromAgent(run, member, args, exec),
       requestWithPublication: (args, exec) => requestWithPublication(run, member, args, exec),
-      requestWorldWithPresentation: member.execution.livedHistoryWriterPresentation && member.id === run.outputAgentId
-        ? (args, exec) => requestWorldWithPresentation(run, member, args, exec) : undefined,
-      writerPresentationReview: incoming?.writerPresentation !== undefined,
+      requestWorldWithPresentation: writerPresentation
+        ? (args, exec) => runtimeExtension.requestWorldWithPresentation(run, member, args, exec) : undefined,
+      directDraftReview, writerPresentationReview,
       captureStateBefore: (namespace, path) => run.captureStateBefore?.(namespace, path, member.id),
+      notePresentationAppend: (namespace, path, value) => notePresentationAppend(run, member, namespace, path, value),
       notifyStateChanged: run.notifyStateChanged,
-      singleGroup: singleGroup ? (args, exec) => runSingleGroupClerk(run, member, binding, packSource, args, exec) : undefined,
-      worldStart: worldTurn ? (args, exec) => startWorldTurn(run, member, binding, args, exec) : undefined,
-      worldSubmit: worldTurn ? (args, exec) => submitWorldTurn(run, member, binding, args, exec) : undefined
+      singleGroup: singleGroup ? (args, exec) => runtimeExtension.runSingleGroupClerk(run, member, binding, packSource, args, exec) : undefined,
+      worldStart: worldTurn ? (args, exec) => runtimeExtension.startWorldTurn(run, member, binding, args, exec) : undefined,
+      worldSubmit: worldTurn ? (args, exec) => runtimeExtension.submitWorldTurn(run, member, binding, args, exec) : undefined,
+      worldResultFields: worldTurn ? handoff?.responseSchema?.properties?.data?.required : undefined,
+      exposeSubmit: tool => { if (binding) binding.submitTool = tool }
     }
     if (simulation || scopedReview || chronicle || singleGroup) return registerTeamTools(args)
     const disposers = [registerTeamTools(args), registerContextTools({ ...args, attachments: ctx.attachments })]
     if (run.config.memory?.collections?.length) disposers.push(registerMemoryTools({ ...args, worldTurn }))
     return () => { for (const dispose of disposers.reverse()) dispose?.() }
-  }
-
-  async function startWorldTurn(run, member, binding, args, exec) {
-    assertInternalAuthority(member)
-    if (!member.outputAuthority.state || binding.worldStarted) {
-      throw teamError('RP_TEAM_WORLD_START_INVALID', 'Start the adjudication handoff once per activation with state authority')
-    }
-    const failedAdjudications = new Set(member.execution.livedHistoryFocusedWorld ? run.handoffRequests
-      .filter(row => row.handoffId === 'ask-world' && row.to === member.id && row.status === 'failed' && row.request?.data?.mode === '裁定')
-      .map(row => row.targetExecutionId) : [])
-    const previousFiles = run.handoffRequests.filter(row => row.handoffId === 'ask-file' && row.from === member.id &&
-      failedAdjudications.has(row.sourceExecutionId))
-    const priorStimulus = previousFiles.flatMap(row => row.request?.data?.stimulus ?? [])
-    const { writes, independentWrites, data, stimulus } = prepareLivedHistoryWorldStart({ run, member, stateStore, args, priorStimulus })
-    const usePrepared = member.execution.livedHistoryPreparedWorldClose
-    const background = usePrepared && validateLivedHistoryWorldBackground({ run, member, stateStore, background: args.background })
-    function prepareClose() {
-      if (!usePrepared) return {}
-      const prepared = prepareLivedHistoryWorldClose({ run, member, stateStore, background })
-      binding.preparedWorldClose = prepared
-      record(run, { type: 'world.close_prepared', agentId: member.id, data: { ...prepared.summary,
-        executionId: binding.executionId, hasClerk: Boolean(data) } })
-      return { prepared: prepared.summary }
-    }
-    if (!data) {
-      const notifications = stageInternalWrites(run, member, [...writes, ...independentWrites])
-      binding.worldStarted = true
-      const close = prepareClose()
-      if (notifications.length) await run.notifyStateChanged(notifications)
-      return { stimulus, ...close }
-    }
-    const rule = member.communication.handoffs.find(rule => rule.id === 'ask-file')
-    const input = { from: member.id, to: rule?.to, handoffId: 'ask-file', data, summary: args.summary,
-      depth: binding.depth, executionId: binding.executionId }
-    run.communication.validateRequest(input)
-    const notifications = stageInternalWrites(run, member, [...writes, ...independentWrites])
-    binding.worldStarted = true
-    const reusable = previousFiles.findLast(row => row.status === 'completed' && stableJson(row.request.data) === stableJson(data))
-    if (reusable) {
-      run.communication.bindWorldReviewFile(binding.requestId, reusable.requestId, binding.executionId)
-      record(run, { type: 'handoff.target_reused', agentId: member.id, data: {
-        requestId: reusable.requestId, handoffId: reusable.handoffId, reusedFromRunId: run.runId,
-        reusedFromRequestId: reusable.requestId, sourceExecutionId: binding.executionId
-      } })
-      const close = prepareClose()
-      if (notifications.length) await run.notifyStateChanged(notifications)
-      return { ...structuredClone(reusable.result), ref: reusable.ref, stimulus, ...close }
-    }
-    const [result, close] = await Promise.all([
-      run.communication.request(input),
-      Promise.resolve().then(prepareClose),
-      notifications.length ? run.notifyStateChanged(notifications) : undefined
-    ])
-    exec.signal?.throwIfAborted()
-    return { ...result, stimulus, ...close }
-  }
-
-  function submitWorldTurn(run, member, binding, args, exec) {
-    if (!member.outputAuthority.state || !exec?.concludeTurn) {
-      throw teamError('RP_TEAM_OUTPUT_FORBIDDEN', 'World batch requires state authority and an active terminal submission')
-    }
-    const { writes, data } = prepareLivedHistoryWorldSubmission({ run, member, stateStore, args, prepared: binding.preparedWorldClose })
-    return submitInternal(run, member, { summary: args.summary, data }, exec, writes)
-  }
-
-  async function runSingleGroupClerk(run, member, binding, source, args, exec) {
-    assertInternalAuthority(member)
-    if (binding.deferredSimulationWrites || !exec?.concludeTurn) {
-      throw teamError('RP_TEAM_CLERK_TURN_INVALID', 'The clerk pipeline requires one active terminal tool call')
-    }
-    const writesByRequest = new Map()
-    binding.deferredSimulationWrites = writesByRequest
-    const simulations = () => run.handoffRequests.filter(row => row.sourceExecutionId === binding.executionId && row.simulation)
-    try {
-      return await finishSingleGroupClerk({ source, member, args,
-        request: input => run.communication.request({ ...input, from: member.id, depth: binding.depth, executionId: binding.executionId }),
-        latestSimulation: () => simulations().at(-1),
-        acceptSimulation: ({ ref }) => {
-          const row = simulations().find(row => row.ref === ref && row.status === 'completed')
-          if (!row || !writesByRequest.has(row.requestId)) throw teamError('RP_TEAM_HANDOFF_FAILED', 'No accepted simulation writes for this handoff')
-          return writesByRequest.get(row.requestId)
-        },
-        submit: (args, accepted) => submitInternal(run, member, args, exec, [], accepted)
-      })
-    } finally {
-      delete binding.deferredSimulationWrites
-    }
   }
 
   async function saveDraft(run, member, args) {
@@ -1880,64 +1901,60 @@ export function createRpAgentTeam(ctx, dependencies) {
     // A handoff that allows references lets the answer forward results this member received verbatim:
     // expand them before the check, so the requester and the schema both see the exact originals.
     const resolved = answering ? run.communication?.resolveAnswerRefs({ requestId: answering, agentId: member.id, data: args.data }) : undefined
-    const submitted = resolved ? resolved.data : args.data
-    if (request?.scopedReview) validateScopedReviewVerdict(request, submitted)
-    let publicationReview
-    if (request?.compactReview === 'draft' && request.writerPresentation === undefined &&
-      member.execution.livedHistoryDirectDraftReview && member.execution.livedHistoryReviewPresentation) {
-      const pending = run.pendingChildren.get(binding.marker)
-      const outcomes = pending?.agentContext?.sources?.review_outcomes
-      publicationReview = member.execution.livedHistoryPassageChoices
-        ? resolveDraftPassageProofs(pending?.draftPassages, args.presentation)
-        : validateDraftPresentation(outcomes, request.request.data.draft, args.presentation)
-    } else if (request?.handoffId === 'ask-world' && batchWrites.length &&
-      (agentById(run.config, request.from)?.execution?.livedHistoryWriterPresentation ||
-        run.config.agents.some(agent => agent.execution?.livedHistoryReviewPresentation))) {
-      publicationReview = { outcomeIds: worldPublicationOutcomes(batchWrites) }
+    const submissionSchema = binding ? binding.submissionSchema : member.execution.submitSchema
+    const provenance = binding?.provenanceBinding
+    const prepared = prepareSubmitBatch({
+      schema: submissionSchema, args, data: resolved ? resolved.data : args.data,
+      provenance: provenance?.policy ?? (request ? submissionHandoff(run, member, request)?.provenance : member.execution.provenance),
+      sources: provenance?.sources ?? []
+    })
+    const citation = request && run.communication.citationBindingFor(answering)
+    const evaluated = citation && evaluateCitations(prepared.data, citation.options, citation.catalog, {
+      restoreChoices: citation.options.choices === true
+    })
+    if (evaluated?.findings.length) {
+      const details = evaluated.findings.map(item => '/data' + item.path + ' ' + (item.note ?? item.kind))
+      throw teamError('RP_TEAM_HANDOFF_RESPONSE_INVALID', 'Handoff response ' + details.join('; '))
     }
-    let writes = batchWrites
+    const submitted = evaluated ? evaluated.data : prepared.data
+    if (request?.verdict) run.communication.validateRequestVerdict(request, submitted)
+    const { writes, data, publicationReview } = runtimeExtension.prepareSubmission({
+      run, member, binding, request, batchWrites, submitted, args, exec, executionId
+    })
     let notifications = []
-    let data = enforceSimulationReview(submitted, request?.compactReview === 'simulation' ? request.request?.data?.precheck : undefined)
-    if (binding?.simulation) {
-      if (request?.status !== 'running' || request.targetExecutionId !== executionId || !exec?.concludeTurn) {
-        throw teamError('RP_TEAM_HANDOFF_FAILED', 'This simulation is no longer accepting a result')
-      }
-      const pending = run.pendingChildren.get(binding.marker)
-      writes = simulationTargets(request.request?.data, submitted, pending.activationVersions)
-      const pack = request.request.data
-      const beats = binding.simulationSubmitParameters ? restoreSimulationGroundRefs(pack, submitted.beats) : submitted.beats
-      if (member.execution.livedHistoryGroundRefs || binding.simulationSubmitParameters) validateSimulationEvidence(pack, beats)
-      if (writes.length && !member.outputAuthority.state) {
-        throw teamError('RP_TEAM_OUTPUT_FORBIDDEN', 'This member has no state-write authority')
-      }
-      data = { beats: beats.map(beat => ({ ...beat,
-        wrote: writes.filter(item => item.person === beat.who).map(item => item.path)
-      })) }
+    const submitsBatch = prepared.writes.length > 0 || prepared.appends.length > 0
+    const validated = answering && run.communication.checkTargetResult({
+      requestId: answering, agentId: member.id, result: { summary: args.summary, data }, validateNotify: submitsBatch
+    })
+    if ((terminal || (request && submitsBatch)) && !validated) {
+      throw teamError('RP_TEAM_HANDOFF_FAILED', 'This handoff is no longer accepting a result')
     }
-    if (binding?.chronicle) {
-      if (!member.outputAuthority.state || !exec?.concludeTurn) {
-        throw teamError('RP_TEAM_OUTPUT_FORBIDDEN', 'Chronicle batch requires state authority and an active terminal submission')
-      }
-      const pending = run.pendingChildren.get(binding.marker)
-      writes = chronicleTargets({ source: pending.chronicleSource, data: submitted, run, agent: member, stateStore })
-      data = { changes: writes.length }
-    }
-    const validated = answering && run.communication.checkTargetResult({ requestId: answering, agentId: member.id, result: { summary: args.summary, data } })
-    if (terminal && !validated) throw teamError('RP_TEAM_HANDOFF_FAILED', 'This handoff is no longer accepting a result')
+    for (const append of prepared.appends) extensions.runtime.validateMemoryAppend(run.config, binding?.worldTurn, append)
+    const plan = { ...prepared, writes: [...writes, ...prepared.writes] }
+    const materialize = () => materializeSubmitBatch(plan, { stateStore, run, member, provenanceState: provenance?.state })
+    const targets = materialize()
     const sourceSession = binding?.simulation && run.executionSessions.find(row => row.executionId === request.sourceExecutionId)?.sessionId
     const deferredWrites = sourceSession && childBindings.get(sourceSession)?.deferredSimulationWrites
     if (deferredWrites) {
-      stateStore.writeBatch({ conversationId: run.conversationId, runId: run.runId, agentId: member.id, targets: writes, validateOnly: true })
-      deferredWrites.set(answering, { member, writes })
-    } else if (writes.length) notifications = stageInternalWrites(run, member, writes)
-    if (acceptedSimulation?.writes.length) {
-      notifications.push(...stageInternalWrites(run, acceptedSimulation.member, acceptedSimulation.writes))
+      stageInternalWrites(run, member, targets, { validateOnly: true })
+      deferredWrites.set(answering, { member, materialize })
+    } else if (request?.redoApproved === false) {
+      stageInternalWrites(run, member, targets, { validateOnly: true })
+      run.communication.holdRedoSubmission(answering, targets.length ? () => {
+        const changed = stageInternalWrites(run, member, materialize())
+        if (changed.length) return () => run.notifyStateChanged(changed)
+      } : undefined)
+    } else if (targets.length) notifications = stageInternalWrites(run, member, targets)
+    if (acceptedSimulation) {
+      const acceptedTargets = acceptedSimulation.materialize()
+      notifications.push(...stageInternalWrites(run, acceptedSimulation.member, acceptedTargets))
     }
-    if (terminal) finishMaterialPack(run, member, binding, data)
+    if (terminal) runtimeExtension.finishMaterialPack(run, member, binding, data)
     resolved?.trace()
     const item = { agentId: member.id, executionId, summary: args.summary,
       data: data === undefined ? undefined : structuredClone(data), ...(publicationReview ? { publicationReview } : {}), at: new Date().toISOString() }
     run.internalResults.push(item)
+    if (citation) run.communication.captureCitationResult(answering, item.data)
     run.members[member.id].result = { summary: item.summary }
     record(run, { type: 'internal.submitted', agentId: member.id, data: { status: 'submitted' } })
     persistRun(run)
@@ -1949,56 +1966,25 @@ export function createRpAgentTeam(ctx, dependencies) {
     return { status: 'accepted' }
   }
 
-  function stageInternalWrites(run, member, writes) {
+  function stageInternalWrites(run, member, writes, { validateOnly = false } = {}) {
     if (!writes.length) return []
+    const target = { conversationId: run.conversationId, runId: run.runId, agentId: member.id, targets: writes }
+    stateStore.writeBatch({ ...target, validateOnly: true })
+    if (validateOnly) return []
     const before = writes.map(({ namespace, path }) => observeStatePath(stateStore, run, namespace, path))
     const notifications = writes.flatMap(({ namespace, path }) => run.captureStateBefore(namespace, path, member.id))
-    const target = { conversationId: run.conversationId, runId: run.runId, agentId: member.id }
-    const accepted = stateStore.writeBatch({ ...target, targets: writes })
+    const accepted = stateStore.writeBatch(target)
     run.stateTransaction = stateStore.status(target)
     for (const [index, { namespace, path, version }] of accepted.entries()) {
+      if (writes[index].operation === 'memory.append' && before[index].beforeMissing) {
+        notePresentationAppend(run, member, namespace, path, writes[index].value)
+      }
       record(run, { type: 'state.operation', agentId: member.id, data: {
         namespace, path, operation: writes[index].operation ?? 'write', version, ...before[index], after: writes[index].value, valuesRecorded: true
       } })
     }
     persistRun(run)
     return notifications
-  }
-
-  async function recoverSkippedDraftReview(run, member, binding, review, { agent, turn, signal }) {
-    if (run.publication || signal.aborted) return
-    const fromThisExecution = row => row.sourceExecutionId === binding.executionId && row.from === member.id
-    const isDraftReview = row => fromThisExecution(row) && row.handoffId === review.id
-    if (run.handoffRequests.some(isDraftReview)) return
-    const event = agent.session.snapshotEvents().findLast(item =>
-      item.type === 'assistant/message' && item.data?.turn === turn && isAppendedSurfaceEvent(item))
-    const message = sessionMessage(event)
-    const finish = event?.data.stream?.findLast(item => item.type === 'chunk' && item.chunk?.type === 'finish')
-    if (finish?.chunk.reason?.kind !== 'stop' || message?.role !== 'assistant' ||
-      (Array.isArray(message.content) && message.content.some(part => part.type === 'tool-call'))) return
-    const draft = assistantText(message)
-    if (!draft.trim()) return
-
-    const world = run.handoffRequests.findLast(row => fromThisExecution(row) && row.handoffId === 'ask-world' && row.status === 'completed')
-    record(run, { type: 'publication.draft_review_recovered', agentId: member.id, data: {
-      sessionId: binding.sessionId, assistantSeq: event.seq, bodyCharacters: draft.length
-    } })
-    let result
-    try {
-      result = await requestWithPublication(run, member, { to: review.to, handoffId: review.id,
-        data: { draft, world_return: world ? { $ref: world.ref } : {} }
-      }, { agent, signal })
-    } catch (error) {
-      // Only a failed dispatched review may use the preset's existing explicit publication fallback.
-      if (signal.aborted || review.onFailure !== 'return_error' ||
-        !run.handoffRequests.some(row => isDraftReview(row) && (row.status === 'failed' || row.mergedDraftReview?.incomplete))) throw error
-    }
-    if (run.publication) return
-    const text = result?.data?.pass === false
-      ? `宿主已补交刚才的正文，核验要求修改。仅按下列问题修一次，直接用 rp_team_publish 的 body 提交修订稿。\n${JSON.stringify(result.data.issues)}`
-      : '宿主补交了刚才的正文，但正文核验未返回。按预设用 rp_team_publish 的 body 提交刚才的原稿。'
-    agent.steer(createUserMessage({ content: [{ type: 'text', text }],
-      source: { kind: 'rp-agent-team', form: 'notice', summary: '正文核验回执' } }))
   }
 
   async function requestWithPublication(run, member, args, exec) {
@@ -2018,33 +2004,16 @@ export function createRpAgentTeam(ctx, dependencies) {
       from: member.id, to: args.to, handoffId: args.handoffId, summary: args.summary, data: args.data, body: args.body,
       topic: args.topic, reason: args.reason, depth: binding?.depth ?? 0, executionId: binding?.executionId, presentation: args.presentation
     }
-    const peer = rule.id === 'check-draft' && parallelDraftReviewPeer(member)
-    let result
-    if (peer) {
-      const batch = await run.communication.requestMany({ from: member.id, depth: input.depth,
-        executionId: input.executionId, draftReview: true,
-        requests: [input, { ...input, to: peer.to, handoffId: peer.id, presentation: undefined }] })
-      result = batch.review
-      if (result.incomplete && !result.data.issues.length) {
-        throw teamError('RP_TEAM_DRAFT_REVIEW_INCOMPLETE', '正文未取得两路核验回执，请按正文核验失败流程处理。')
-      }
-    } else result = await run.communication.request(input)
-    if (result.data?.pass !== true) return result
+    const result = await run.communication.request(input)
+    runtimeExtension.requireLegacyReviewReceipt(run.config, rule, result)
+    if (result.incomplete || result.data?.pass !== true) return result
     exec.signal?.throwIfAborted()
     assertActiveCaller(exec.agent, run, member, sessionId)
-    return publishFromAgent(run, member, { bodyRef: { $ref: result.ref, side: 'request', pointer: '/draft' } }, exec)
-  }
-
-  async function requestWorldWithPresentation(run, member, args, exec) {
-    const binding = childBindings.get(String(exec?.agent?.session?.id ?? ''))
-    const result = await run.communication.request({
-      from: member.id, to: args.to, handoffId: args.handoffId, summary: args.summary, data: args.data, body: args.body,
-      topic: args.topic, reason: args.reason, depth: binding?.depth ?? 0, executionId: binding?.executionId
-    })
-    const world = run.handoffRequests.find(row => row.handoffId === args.handoffId && row.from === member.id &&
-      row.sourceExecutionId === binding?.executionId && row.ref === result.ref)
-    const presentationCandidates = writerPresentationCandidates(run, member, stateStore, world)
-    return presentationCandidates.length ? { ...result, presentationCandidates } : result
+    const bodyRef = { $ref: result.ref, side: 'request', pointer: '/draft' }
+    const guarded = runtimeExtension.guardApprovedDraft(run, member, binding?.executionId,
+      run.communication.resolveApprovedBody({ writer: member.id, bodyRef }).data, result)
+    if (guarded) return guarded
+    return publishFromAgent(run, member, { bodyRef }, exec)
   }
 
   async function publishFromAgent(run, member, args, exec) {
@@ -2056,13 +2025,7 @@ export function createRpAgentTeam(ctx, dependencies) {
     const approved = args.bodyRef === undefined ? undefined : run.communication.resolveApprovedBody({ writer: member.id, bodyRef: args.bodyRef })
     const sessionId = String(exec?.agent?.session?.id ?? '')
     const executionId = childBindings.get(sessionId)?.executionId
-    if (!approved && parallelDraftReviewPeer(member)) {
-      const review = run.handoffRequests.findLast(row => row.from === member.id && row.sourceExecutionId === executionId &&
-        row.handoffId === 'check-draft' && row.mergedDraftReview)
-      if (review?.mergedDraftReview.verdict.issues.some(issue => args.body.includes(issue.quote))) {
-        throw teamError('RP_TEAM_DRAFT_REVIEW_REJECTED', '正式稿仍包含核验指出的原句。请先修正这些原句再发布。')
-      }
-    }
+    if (!approved) runtimeExtension.validateUnapprovedDraft(run, member, executionId, args.body)
     const activation = run.sessionBindings.get(sessionId)?.activation
     if (run.publication) {
       if (run.publicationFinalized) throw teamError('RP_TEAM_ALREADY_PUBLISHED', 'The final publication is already locked')
@@ -2087,11 +2050,128 @@ export function createRpAgentTeam(ctx, dependencies) {
     approved?.trace()
     run.publication.activation = activation
     run.publication.executionId = executionId
-    if (approved && member.execution.livedHistoryWriterPresentation) run.publication.reviewRef = args.bodyRef.$ref
+    if (genericPresentationPolicy(run)) run.presentationReviewRef = approved ? args.bodyRef.$ref : undefined
+    extensions.runtime.bindPublicationRef(member, approved, run.publication, args.bodyRef, run.config)
     record(run, { type: 'publication.candidate', agentId: member.id, data: { status: 'candidate', activation, bodyCharacters: publication.body.length } })
     persistRun(run)
     exec?.concludeTurn?.()
     return { status: 'staged', runId: run.runId, publicationId: `${run.runId}:publication` }
+  }
+
+  function genericPresentationPolicy(run) {
+    return extensions.runtime.legacyPresentationPolicy(run.config) ? undefined : run.config.presentation
+  }
+
+  function notePresentationAppend(run, member, namespace, path, value) {
+    if (!genericPresentationPolicy(run) || typeof value?.id !== 'string') return
+    const entries = run.presentationAppends ??= []
+    entries.push({ namespace, path, id: value.id, memberId: member.id })
+  }
+
+  function currentPresentationCandidates(run, observer) {
+    const options = genericPresentationPolicy(run)
+    const appended = run.presentationAppends ?? []
+    if (!appended.length) return []
+    const collection = run.config.memory.collections.find(item => item.id === options.collection)
+    const { namespace, path } = collection
+    const snapshot = stateStore.snapshot({ conversationId: run.conversationId, runId: run.runId })
+    const raw = readPath(snapshot[namespace], parsePointer(path) ?? [])
+    if (!Array.isArray(raw)) return []
+    if (!observer) return collectPresentationCandidates(options, collection, raw, appended)
+    const required = ['/id', '/content', '/active', options.statusField, ...(options.excludeSources ? [options.excludeSources.field] : [])]
+    const visible = projectStateValueForAgent(observer, namespace, path, raw)
+    const readable = appended.filter(item => item.namespace === namespace && required.every(field =>
+      projectStateValueForAgent(observer, namespace, item.path + field, true) === true))
+    return collectPresentationCandidates(options, collection, visible, readable)
+  }
+
+  function capturePresentationRequest(run, { sender, recipient, rule, draft, proof }) {
+    if (sender.id !== run.outputAgentId || !sender.outputAuthority.user) return undefined
+    const kind = run.config.presentation.proof
+    if (!rule?.verdict || typeof draft !== 'string' || !draft.trim()) {
+      if (kind === 'writer' && proof !== undefined) {
+        throw teamError('RP_TEAM_HANDOFF_REQUEST_INVALID', 'Presentation proof needs a verdict handoff with the visible draft text')
+      }
+      return undefined
+    }
+    const candidates = currentPresentationCandidates(run, kind === 'writer' ? sender : recipient)
+    if (kind === 'review') return { kind, draft, candidates }
+    const proofs = proof === undefined ? [] : proof
+    try {
+      validatePresentationProof(candidates, draft, proofs)
+    } catch (error) {
+      if (error?.code !== 'RP_TEAM_HANDOFF_RESPONSE_INVALID') throw error
+      throw teamError('RP_TEAM_HANDOFF_REQUEST_INVALID', error.message)
+    }
+    return { kind, draft, candidates, writerProof: bindWriterPresentation(candidates, draft, proofs) }
+  }
+
+  function presentationReviewFor(run) {
+    const { agentId, executionId, body } = run.publication
+    if (!executionId) return undefined
+    const grouped = new Map()
+    for (const row of run.handoffRequests) {
+      if (row.from !== agentId || row.sourceExecutionId !== executionId) continue
+      const key = row.verdictGroupBatchId ?? row.draftReviewBatchId ?? row.requestId
+      const lanes = grouped.get(key) ?? []
+      lanes.push({ row, binding: run.communication.presentationBindingFor(row.requestId) })
+      grouped.set(key, lanes)
+    }
+    const reviews = [...grouped.values()].filter(lanes => lanes.some(lane => lane.binding))
+    if (run.presentationReviewRef !== undefined) {
+      return reviews.find(lanes => lanes.some(({ row }) => row.ref === run.presentationReviewRef))
+    }
+    if (reviews.length === 1) return reviews[0]
+    const exact = reviews.filter(lanes => lanes.some(({ binding }) => binding?.draft.trim() === body))
+    return exact.length === 1 ? exact[0] : undefined
+  }
+
+  function genericPresentationTargets(run) {
+    const options = genericPresentationPolicy(run)
+    if (!options) return []
+    const candidates = currentPresentationCandidates(run)
+    if (!candidates.length) return []
+    const lanes = presentationReviewFor(run) ?? []
+    const draft = lanes.find(lane => lane.binding)?.binding.draft
+    const merged = lanes.map(({ row }) => mergedGroupVerdict(row)).find(Boolean)
+    const verdict = merged?.verdict ?? lanes[0]?.row.result?.data
+    const complete = Boolean(draft) && typeof verdict?.pass === 'boolean' && Array.isArray(verdict.issues) &&
+      lanes.every(({ row, binding }) => row.status === 'completed' && row.redoApproved !== false && binding?.draft === draft) &&
+      (!(lanes[0]?.row.verdictGroupBatchId || lanes[0]?.row.draftReviewBatchId) || merged?.incomplete === false)
+    const rejected = verdict?.pass === false ? verdict.issues : []
+    const proofs = complete ? lanes.map(({ row, binding }) => ({
+      candidates: binding.candidates,
+      entries: binding.kind === 'writer' ? binding.writerProof :
+        row.result?.data?.presentation === undefined ? [] : validatePresentationProof(binding.candidates, draft, row.result.data.presentation)
+    })) : []
+    const versions = stateStore.versionsSnapshot({ conversationId: run.conversationId, runId: run.runId })
+    return candidates.flatMap(candidate => {
+      const visible = proofs.filter(item => item.candidates.some(bound => bound.event === candidate.event &&
+        bound.path === candidate.path && bound.agentId === candidate.agentId && bound.content === candidate.content))
+      const evidence = new Map(visible.flatMap(({ entries }) => entries.filter(entry => entry.event === candidate.event)
+        .map(entry => [stableJson(entry), entry])))
+      const proof = evidence.size === 1 ? evidence.values().next().value : undefined
+      const exactStart = draft?.indexOf(candidate.content)
+      const repeated = exactStart >= 0 && draft.indexOf(candidate.content, exactStart + 1) !== -1
+      const ambiguous = !proof && repeated && run.publication.body.includes(candidate.content)
+      const decided = complete && visible.length > 0 && evidence.size <= 1 && !ambiguous
+      const target = presentationTarget(candidate, {
+        body: run.publication.body, draft, rejected, proof: decided ? proof : undefined,
+        complete: decided, allowIndependent: decided && !repeated, keepPendingWhenIncomplete: true,
+        downgradeIssueKinds: options.downgradeIssueKinds, ...(exactStart >= 0 ? { independentStart: exactStart } : {})
+      }, options.values, versions)
+      return target ? [target] : []
+    })
+  }
+
+  function configuredPresentationLedger(run, target) {
+    const options = genericPresentationPolicy(run)
+    if (!options) return false
+    const collection = run.config.memory.collections.find(item => item.id === options.collection)
+    if (target.namespace !== collection.namespace || !target.path.startsWith(collection.path + '/')) return false
+    const row = target.path.slice(collection.path.length + 1)
+    const slash = row.indexOf('/')
+    return slash > 0 && /^(?:0|[1-9]\d*)$/u.test(row.slice(0, slash)) && row.slice(slash) === options.statusField
   }
 
   async function finalizePublication(run) {
@@ -2102,7 +2182,10 @@ export function createRpAgentTeam(ctx, dependencies) {
       throw teamError('RP_TEAM_CANCELLED', String(signal?.reason?.message ?? signal?.reason ?? 'RP Agent Team runtime disposed'))
     }
     run.publicationFinalized = true
-    const ledger = publicationLedgerTargets({ run, stateStore, executionId: run.publication.executionId })
+    const ledger = [
+      ...runtimeExtension.publicationLedgerTargets(run).filter(entry => !configuredPresentationLedger(run, entry.target)),
+      ...genericPresentationTargets(run)
+    ]
     if (ledger.length) {
       for (const agentId of new Set(ledger.map(entry => entry.agentId))) {
         stageInternalWrites(run, agentById(run.config, agentId), ledger.filter(entry => entry.agentId === agentId).map(entry => entry.target))
@@ -2878,16 +2961,6 @@ export function createRpAgentTeam(ctx, dependencies) {
   function runDataDirectory(conversationId, runId) { return runDataDirectoryPath(dataRoot, conversationId, runId) }
   function manualFile(conversationId) { return manualSelectionPath(store.path, conversationId) }
 
-  function nativeMember(rootSessionId, memberSessionId) {
-    const root = ctx.agents.get(String(rootSessionId))
-    return root ? ctx.agentTeams.listMembers(root).find(item => String(item.id) === String(memberSessionId)) : undefined
-  }
-
-  function pendingChildFor(run, description = '') {
-    const marker = String(description).match(/rp-agent-team-activation:[^\s|]+/)?.[0]
-    return marker ? run.pendingChildren.get(marker) : undefined
-  }
-
 }
 
 function normalizeHistoricalRun(conversationId, value) {
@@ -3112,6 +3185,15 @@ function assistantText(message) {
   if (typeof message?.content === 'string') return message.content
   if (!Array.isArray(message?.content)) return ''
   return message.content.filter(part => part?.type === 'text').map(part => String(part.text ?? '')).join('')
+}
+
+/** The product keeps the card opening outside the native Session; members read it as the first assistant message. */
+export function withProductOpening(history, details) {
+  const opening = details?.messages?.find(message => message?.id === 'opening' && message.role === 'assistant')
+  const content = opening ? assistantText(opening) : ''
+  if (!content.trim()) return history
+  if (history[0]?.role === 'assistant' && history[0].content === content) return history
+  return [{ role: 'assistant', content }, ...history]
 }
 
 function childTurnEndError(data) {

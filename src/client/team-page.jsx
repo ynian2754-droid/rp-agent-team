@@ -7,13 +7,14 @@ import { Field, More, Segmented } from './fields.jsx'
 import { TypedField } from './typed-field.jsx'
 import { StateDefinitions } from './state-definitions.jsx'
 import { ParametersEditor } from './parameter-editor.jsx'
-import { BudgetFields, MemoryDefinitions } from './resource-settings.jsx'
+import { BudgetFields, KnowledgeDefinitions, MemoryDefinitions, PresentationSettings } from './resource-settings.jsx'
 import { MembersPage } from './members.jsx'
+import { ValueView } from './author-pages.jsx'
 
 const LIMITS = { concurrency: 4, maxActivations: 32, maxPerAgent: 3, maxDepth: 4 }
 
 /** The team being edited: its members, the values an ordinary user adjusts, and the author's settings. */
-export function TeamPage({ conversationId, editor, snapshot, changes }) {
+export function TeamPage({ conversationId, editor, snapshot, changes, validation }) {
   const ui = useKeyed(workspaceUi, conversationId)
   const view = TEAM_VIEWS.includes(ui.teamView) ? ui.teamView : 'members'
   const config = editor.draft
@@ -31,14 +32,14 @@ export function TeamPage({ conversationId, editor, snapshot, changes }) {
       <Segmented className="rp-team-pill" label={t('teamNav.label')} value={view} options={options} onChange={next => workspaceUi.update(conversationId, { teamView: next })} />
     </div>
     <div className="rp-team-teampage-body">
-      {view === 'members' ? <MembersPage conversationId={conversationId} editor={editor} snapshot={snapshot} changes={changes} />
+      {view === 'members' ? <MembersPage conversationId={conversationId} editor={editor} snapshot={snapshot} changes={changes} validation={validation} />
         : view === 'params' ? <div className="rp-team-scroll"><div className="rp-team-page"><ParametersEditor conversationId={conversationId} editor={editor} options={snapshot.options} /></div></div>
-          : <SettingsPage conversationId={conversationId} editor={editor} />}
+          : <SettingsPage conversationId={conversationId} editor={editor} validation={validation} />}
     </div>
   </div>
 }
 
-function SettingsPage({ conversationId, editor }) {
+function SettingsPage({ conversationId, editor, validation }) {
   const config = editor.draft
   const update = change => drafts.update(conversationId, change)
   const setConfig = change => update(state => editConfig(state, change(state.draft)))
@@ -85,6 +86,13 @@ function SettingsPage({ conversationId, editor }) {
 
       <StateDefinitions conversationId={conversationId} editor={editor} />
       <MemoryDefinitions conversationId={conversationId} editor={editor} />
+      <KnowledgeDefinitions conversationId={conversationId} editor={editor} validation={validation} />
+      <PresentationSettings conversationId={conversationId} editor={editor} validation={validation} />
+      {Object.keys(config.extensions ?? {}).length ? <section className="rp-team-block">
+        <h3>{t('author.teamExtensions')}</h3>
+        <ValueView value={config.extensions} />
+        {validation ? <p className="rp-team-callout is-error" role="alert">{validation}</p> : null}
+      </section> : null}
     </div>
   </div>
 }

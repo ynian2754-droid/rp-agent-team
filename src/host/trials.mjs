@@ -794,7 +794,7 @@ function normalizeInitialState(value) {
   })
 }
 
-function normalizeVariants(value) {
+export function normalizeVariants(value) {
   if (!Array.isArray(value) || value.length < 1 || value.length > 2) {
     throw teamError('RP_TEAM_TRIAL_VARIANTS_INVALID', 'A trial requires one or two sequential variants.')
   }

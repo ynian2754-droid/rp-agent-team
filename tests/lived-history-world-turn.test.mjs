@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { prepareLivedHistoryWorldClose, prepareLivedHistoryWorldStart, prepareLivedHistoryWorldSubmission,
-  validateLivedHistoryWorldBackground } from '../src/host/lived-history-world-turn.mjs'
+  validateLivedHistoryWorldBackground } from '../src/host/extensions/lived-history/lived-history-world-turn.mjs'
 import { StateStore } from '../src/host/state-store.mjs'
 import { defaultTeamConfig } from '../src/shared/schema.mjs'
 
@@ -179,16 +179,16 @@ test('terminal batch rejects duplicate records and premature forward event keys 
 test('world receipt uses exact active event links and allows an observation without a recorded event', t => {
   const { submit, read, write } = fixture(t)
   write([{ namespace, path: `${eventsPath}/1`, value: { id: 'archived', ...event('旧记录。'), active: false }, expectedVersion: 0 }])
-  const events = [{ key: 'xing_answers', record: event('星凛答「留下」。') }]
+  const events = [{ key: 'npc_answers', record: event('林遥答「留下」。') }]
   const state = [{ path: worldPath, value: { now: '22:49' }, expectedVersion: 0 }]
-  for (const invalid of ['星凛答话', 'archived', null]) {
+  for (const invalid of ['林遥答话', 'archived', null]) {
     assert.throws(() => submit({ data: { established: [{ event: invalid }] }, events, state }),
-      /established\[0\]\.event.*active event ID.*Available keys: xing_answers/u)
+      /established\[0\]\.event.*active event ID.*Available keys: npc_answers/u)
   }
   assert.equal(read(eventsPath).value.length, 2)
   assert.equal(read(worldPath).value.now, '22:47')
-  const result = submit({ data: { established: [{ event: 'old' }, { event: 'xing_answers' },
-    { event: { $event: 'xing_answers' } }, { content: '风扇仍在响。' }] }, events, state })
+  const result = submit({ data: { established: [{ event: 'old' }, { event: 'npc_answers' },
+    { event: { $event: 'npc_answers' } }, { content: '风扇仍在响。' }] }, events, state })
   assert.deepEqual(result.data.established, [
     { event: 'old' }, { event: result.writes[0].value.id }, { event: result.writes[0].value.id }, { content: '风扇仍在响。' }
   ])

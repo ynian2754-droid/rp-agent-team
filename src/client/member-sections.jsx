@@ -10,8 +10,11 @@ import { conditionProblem, modelInfo, presetInfo } from './summaries.js'
 import { Check, Field, Icon, JsonField, More, PeerChecklist, Radio } from './fields.jsx'
 import { nameList } from './format.js'
 import { ConditionTree } from './condition-editor.jsx'
-import { conditionValueInvalid } from './typed-field.jsx'
+import { conditionValueInvalid, TypedField, typedBuffers } from './typed-field.jsx'
 import { HandoffEditor } from './handoff-editor.jsx'
+import { ProvenanceFields, standaloneSubmitDefault, SubmitBatchFields, submitSchemaError } from './submission-contract-fields.jsx'
+import { declaresSubmitBatchField } from '../shared/value-schema.mjs'
+import { legacyProvenanceOperation } from '../shared/extensions/lived-history.mjs'
 import { stateChoices } from './author-model.js'
 import { EventTriggerFields } from './event-trigger-editor.jsx'
 import { promptOutline, promptParameters } from './prompt-outline.js'
@@ -167,6 +170,20 @@ export function TriggerSection({ member, config, edit, json, conversationId, set
         <option value="stop">{t('stopOnFailure')}</option>
       </select>
     </Field>
+    <Field label={t('malformedRetries')} hint={t('malformedRetriesHint')}>
+      <input type="number" min="0" max="3" step="1" value={member.execution.malformedRetries ?? 0}
+        onChange={event => {
+          const count = Number(event.target.value)
+          if (Number.isInteger(count) && count >= 0 && count <= 3) {
+            edit({ execution: { ...member.execution, malformedRetries: count } })
+          }
+        }} />
+    </Field>
+    <Check label={t('bracketRepair')} hint={t('bracketRepairHint')} checked={member.execution.bracketRepair === true}
+      onChange={enabled => {
+        const { bracketRepair, ...execution } = member.execution
+        edit({ execution: enabled ? { ...execution, bracketRepair: true } : execution })
+      }} />
   </>
 }
 
@@ -268,7 +285,7 @@ export function StateSection({ member, config, edit, json }) {
   </>
 }
 
-export function OutputSection({ member, config, options, edit, json, changeConfig }) {
+export function OutputSection({ member, config, options, edit, json, changeConfig, conversationId, setInvalid }) {
   const publisher = config.output.agentId === member.id
   const capabilities = options?.capabilities || []
   const known = new Set(capabilities.map(item => item.id))
@@ -292,6 +309,7 @@ export function OutputSection({ member, config, options, edit, json, changeConfi
         </>}
       </div>
     </fieldset>
+    <StandaloneSubmitFields member={member} edit={edit} conversationId={conversationId} setInvalid={setInvalid} />
     <fieldset className="rp-team-group">
       <legend>{t('capabilities')}</legend>
       <p className="rp-team-note">{t('teamDataToolsHelp')}</p>
@@ -315,4 +333,51 @@ export function OutputSection({ member, config, options, edit, json, changeConfi
       <JsonField label={t('trustedGroupIds')} value={trusted} binding={trustedJson} />
     </More>
   </>
+}
+
+
+function StandaloneSubmitFields({ member, edit, conversationId, setInvalid }) {
+  const { execution } = member
+  const schema = execution.submitSchema
+  const legacy = Boolean(legacyProvenanceOperation(member))
+  const set = patch => edit({ execution: { ...execution, ...patch } })
+  const buffer = field => [conversationId, member.id, 'standalone', field].join('/')
+  const invalid = (key, value) => setInvalid?.('standalone-' + key, value)
+  const clear = field => {
+    const key = buffer(field)
+    typedBuffers.removeWhere(path => path === key || path.startsWith(key + '/'))
+    invalid(key, false)
+  }
+  const changeSchema = submitSchema => {
+    const stillLegacy = legacy && Boolean(legacyProvenanceOperation({ ...member, execution: { ...execution, submitSchema } }))
+    if (execution.provenance && !stillLegacy && !declaresSubmitBatchField(submitSchema, 'appends')) {
+      clear('provenance')
+      set({ submitSchema, provenance: undefined })
+    } else set({ submitSchema })
+  }
+  return <fieldset className="rp-team-group">
+    <legend>{t('author.standaloneSubmit')}</legend>
+    <Check label={t('author.handoffSubmitTool')} hint={t('author.standaloneSubmitHelp')} checked={Boolean(schema)} disabled={legacy}
+      onChange={enabled => {
+        if (!enabled) {
+          clear('submit')
+          clear('provenance')
+        }
+        changeSchema(enabled ? standaloneSubmitDefault() : undefined)
+      }} />
+    {schema ? <>
+      <SubmitBatchFields schema={schema} onChange={next => {
+        clear('submit')
+        changeSchema(next)
+      }} />
+      <ProvenanceFields value={execution.provenance} enabled={legacy || declaresSubmitBatchField(schema, 'appends')}
+        onChange={provenance => set({ provenance })} buffer={buffer} clear={clear} setInvalid={invalid} />
+      <More summary={t('author.handoffSubmitSchema')}>
+        <Field label={t('author.handoffSubmitSchema')} hint={t('author.handoffSubmitSchemaHelp')} error={submitSchemaError(schema)}>
+          <TypedField chooseType={false} value={schema} bufferKey={buffer('submit')}
+            onChange={changeSchema} onInvalid={value => invalid(buffer('submit'), value)} />
+        </Field>
+      </More>
+    </> : null}
+  </fieldset>
 }

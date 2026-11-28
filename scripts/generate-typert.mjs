@@ -38,7 +38,7 @@ await writeFile(path.join(packageRoot, 'package.json'), JSON.stringify({
   },
   files: [
     'lib/typert.host.js', 'lib/typert.host.d.ts',
-    'lib/typert.remote-client.js', 'lib/typert.remote-client.d.ts'
+    'lib/typert.remote-client.js', 'lib/typert.remote-client.d.ts', 'lib/typert.remote-client.d.ts.map'
   ]
 }, null, 2))
 

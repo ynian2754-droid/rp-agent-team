@@ -42,6 +42,8 @@ export class StateStore {
     for (const definition of team.state.definitions) {
       if (Object.hasOwn(definition, 'default')) setDefaultIfMissing(namespaces, definition.namespace, definition.path, definition.default)
     }
+    // Repairs objects committed before their declaration gained a default, so one bad write cannot block every later run.
+    fillRequiredDefaults(namespaces, team.state.definitions)
     validateConfiguredState(team, namespaces)
     const pathVersions = { ...record.pathVersions }
     const opened = {
@@ -198,6 +200,10 @@ export class StateStore {
         && other.writes.some(item => overlaps(write.namespace, write.path, item.namespace, item.path)))
       if (reserved) throw teamError('RP_TEAM_STATE_CONFLICT', `State path ${write.namespace}${write.path} is reserved by pending run ${reserved.runId}`)
     }
+    // Validate the state commit() will persist, not only the run's overlay, before a product receipt depends on it.
+    const committed = cloneJson(record.namespaces)
+    applyRunWrites(committed, run)
+    validateConfiguredState(run.config, committed)
     run.status = 'pending'
     run.receiptKey = requiredText(receiptKey, 'receiptKey')
     run.stagedAt = new Date().toISOString()
@@ -226,14 +232,8 @@ export class StateStore {
     }
     run.priorCommittedState = committedSnapshot(record)
     const nextRevision = record.revision + 1
-    for (const write of run.writes) {
-      if (write.namespace !== 'world') {
-        record.namespaces[write.namespace] ??= cloneJson(run.state[write.namespace] ?? {})
-        if (write.operation === 'remove') deletePointer(record.namespaces[write.namespace], write.path)
-        else setPointer(record.namespaces[write.namespace], write.path, write.value)
-      }
-      record.pathVersions[pathKey(write.namespace, write.path)] = nextRevision
-    }
+    applyRunWrites(record.namespaces, run)
+    for (const write of run.writes) record.pathVersions[pathKey(write.namespace, write.path)] = nextRevision
     record.revision = nextRevision
     run.status = 'committed'
     run.receipt = cloneJson(receipt)
@@ -760,6 +760,39 @@ function overlaps(leftNamespace, leftPath, rightNamespace, rightPath) {
 }
 function overlapsPath(left, right) {
   return pathWithin(left, right) || pathWithin(right, left)
+}
+
+/** Apply staged writes to committed namespaces on the same base the run validated: declared defaults first. */
+function applyRunWrites(namespaces, run) {
+  const writes = run.writes.filter(write => write.namespace !== 'world')
+  for (const write of writes) namespaces[write.namespace] ??= cloneJson(run.state[write.namespace] ?? {})
+  const definitions = [...run.config.state.definitions].sort((left, right) => left.path.length - right.path.length)
+  for (const definition of definitions) {
+    if (definition.path === '' || !Object.hasOwn(definition, 'default') || !Object.hasOwn(namespaces, definition.namespace)) continue
+    // A write below a path the run saw only as its default must not commit a partial object.
+    const below = writes.some(write => write.namespace === definition.namespace && write.path !== definition.path && pathWithin(definition.path, write.path))
+    if (below && getPointer(namespaces[definition.namespace], definition.path) === undefined) {
+      setPointer(namespaces[definition.namespace], definition.path, definition.default)
+    }
+  }
+  fillRequiredDefaults(namespaces, run.config.state.definitions)
+  for (const write of writes) {
+    if (write.operation === 'remove') deletePointer(namespaces[write.namespace], write.path)
+    else setPointer(namespaces[write.namespace], write.path, write.value)
+  }
+}
+
+/** Restore required object keys that a declared default supplies, without replacing any existing value. */
+function fillRequiredDefaults(namespaces, definitions) {
+  for (const definition of definitions) {
+    const required = definition.valueSchema?.required
+    if (!Array.isArray(required) || !isRecord(definition.default)) continue
+    const value = getPointer(namespaces[definition.namespace], definition.path)
+    if (!isRecord(value)) continue
+    for (const key of required) {
+      if (!Object.hasOwn(value, key) && Object.hasOwn(definition.default, key)) setOwn(value, key, cloneJson(definition.default[key]))
+    }
+  }
 }
 
 function setDefaultIfMissing(namespaces, namespace, path, value) {

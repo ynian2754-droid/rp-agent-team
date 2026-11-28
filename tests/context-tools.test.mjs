@@ -67,6 +67,33 @@ function fixture(t, sources = [{ type: 'hidden_state', selector: '/variables' }]
     call: (name, input, execution = exec) => tools.get(name).execute(input, execution) }
 }
 
+test('state snapshot selects declared readable fields at activation start and redacts denied descendants', async t => {
+  const facts = { type: 'state_snapshot', namespace: 'shared', path: '/facts/note' }
+  const world = { type: 'state_snapshot', namespace: 'world', path: '/variables' }
+  const f = fixture(t, [facts, world, facts,
+    { type: 'state_snapshot', namespace: 'world', path: '/variables/hidden' },
+    { type: 'state_snapshot', namespace: 'shared', path: '/undeclared' },
+    { type: 'state_snapshot', namespace: 'shared', path: '/facts/missing' }])
+  const activate = () => createChildContextData({ run: f.run, agent: f.member, stateStore: f.store }).agentContext
+  const before = activate()
+  assert.deepEqual(before.categories, ['state_snapshot'])
+  assert.deepEqual(before.sources.state_snapshot, [
+    { namespace: 'shared', path: '/facts/note', value: 'before' },
+    { namespace: 'world', path: '/variables', value: { score: 1, list: [1], optional: 'remove me' } }
+  ])
+  assert.ok(!JSON.stringify(before).includes('SECRET_CANARY'))
+  await f.call('rp_team_write_state', { namespace: 'shared', path: '/facts/note', value: false, expectedVersion: 0 })
+  assert.equal(activate().sources.state_snapshot[0].value, false)
+  assert.equal(before.sources.state_snapshot[0].value, 'before')
+  const preset = exportPreset(f.config)
+  assert.equal(preset.dependencies.minimumPluginVersion, '0.9.2')
+  assert.deepEqual(parsePreset(preset).agents[0].context.sources, f.member.context.sources)
+  for (const path of ['', '/facts/*', '/facts/~2']) {
+    f.member.context.sources[0] = { ...facts, path }
+    assert.throws(() => normalizeTeamConfig(f.config), { code: 'RP_TEAM_INVALID_CONFIG' })
+  }
+})
+
 test('provenance chronicle sees only selected published assistant history and keeps opening material separate', t => {
   const { member, run, store } = fixture(t, [
     { type: 'current_input' }, { type: 'recent_history', limit: 2 }, { type: 'full_history' },
@@ -95,6 +122,19 @@ test('provenance chronicle sees only selected published assistant history and ke
   assert.equal(opening.agentContext.sources.current_input.text, run.currentInput)
   assert.equal(opening.agentContext.sources.chronicle_sources, undefined)
   assert.deepEqual(opening.chronicleSources, [])
+
+  run.currentInput = '本轮尚未转录的输入'
+  run.sources.current_input.text = run.currentInput
+  delete member.execution.livedHistoryPhase
+  member.execution.extension = { id: 'livedHistory', role: 'chronicler', options: { chronicleProvenance: true, sourceInputs: true } }
+  const withInputs = createChildContextData({ run, agent: member, stateStore: store })
+  assert.deepEqual(withInputs.chronicleSources, [{ id: 'published-1', user_input: '历史玩家输入', text: history[2].content }])
+  assert.deepEqual(withInputs.agentContext.sources.chronicle_sources, withInputs.chronicleSources)
+  run.sources.recent_history = [history[0], history[2]]
+  assert.deepEqual(createChildContextData({ run, agent: member, stateStore: store }).chronicleSources,
+    [{ id: 'published-1', text: history[0].content }, { id: 'published-2', text: history[2].content }], 'only the message right before a passage is its input')
+  run.sources.recent_history = history
+  delete member.execution.extension
 
   member.execution.livedHistoryPhase = 'chronicle'
   const legacy = createChildContextData({ run, agent: member, stateStore: store })
@@ -148,7 +188,11 @@ test('focused world keeps the previous beat verbatim and retrieves only authoriz
   assert.deepEqual(packet.agentContext.sources.world_source_lookup, ['recent_history', 'character_card', 'worldbook'])
   assert.deepEqual(packet.agentContext.sources.agent_messages, [{ requestId: 'current', from: 'agent-2', handoffId: 'ask-world', data: { mode, input: 'Hello' } }])
   for (const key of ['current_input', 'recent_history', 'character_card', 'worldbook']) assert.equal(Object.hasOwn(packet.agentContext.sources, key), false)
-  const text = childPrompt(f.member, f.run, packet.agentContext, 1, pending)[0].text
+  const prompt = childPrompt(f.member, f.run, packet.agentContext, 1, pending)[0].text
+  assert.doesNotMatch(prompt, /当前裁定限定规则/, 'the instructions travel once, in the system message')
+  assert.match(prompt, / for run run, activation 1./)
+  const text = childPolicy(f.member, f.run, 1, pending) + prompt
+  assert.equal(childPolicy(f.member, { ...f.run, runId: 'another-run' }, 1, pending), childPolicy(f.member, f.run, 1, pending), 'the system message is the same in every run')
   assert.match(text, /当前裁定限定规则/)
   assert.match(text, /上传按钮仍灰着/)
   assert.doesNotMatch(text, /开卷专用规则|SECRET_CANARY|仅在堵住传输接口|更早的正文|同义转述/)

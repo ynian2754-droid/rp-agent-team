@@ -3,8 +3,10 @@ import { activeUserInputIds, isAppendedSurfaceEvent, readSessionEvents } from '.
 import { triggerIdentity } from './event-triggers.mjs'
 import { MANAGED_CAPABILITIES, TRUSTED_CAPABILITIES, capabilityLabel } from './native-policy.mjs'
 import { describeStateToolAccess, projectStateValueForAgent } from './state-store.mjs'
-import { missingContextSelections } from './context-policy.mjs'
-import { projectAgentContext, projectAvailableSources } from './agent-context.mjs'
+import { missingContextSelections, selectPointer } from './context-policy.mjs'
+import { projectAgentContext, projectAgentKnowledge, projectAvailableSources, projectStateSnapshot } from './agent-context.mjs'
+import { createCommunication } from './communication.mjs'
+import { isJsonValue } from '../shared/value-schema.mjs'
 import { exportComponent, prepareComponentImport } from '../shared/components.mjs'
 import { evaluateCondition, normalizeTeamConfig, teamError } from '../shared/schema.mjs'
 import { resolveAuthorParameters } from '../shared/author-parameters.mjs'
@@ -45,7 +47,7 @@ export function createAuthorToolsApi({ ctx, store, stateStore, getOptions, readS
       }
     },
 
-    async previewConfig({ conversationId, config, parameterValues = {}, inputText, manualAgentIds = [] }) {
+    async previewConfig({ conversationId, config, parameterValues = {}, inputText, manualAgentIds = [], incoming }) {
       const id = requireConversationId(conversationId)
       if (inputText !== undefined && typeof inputText !== 'string') throw teamError('RP_TEAM_INVALID_REQUEST', 'inputText must be text')
       if (!Array.isArray(manualAgentIds) || manualAgentIds.some(value => typeof value !== 'string')) {
@@ -55,6 +57,19 @@ export function createAuthorToolsApi({ ctx, store, stateStore, getOptions, readS
       const normalized = resolved.config
       const snapshot = await readAuthorSnapshot(ctx, id)
       const issues = []
+      let previewIncoming
+      if (incoming !== undefined) {
+        try {
+          previewIncoming = previewIncomingHandoff(normalized, incoming, inputText ?? snapshot.context?.currentUserInput)
+        } catch (error) {
+          const unresolved = error?.code === 'RP_TEAM_HANDOFF_REF_INVALID' || error?.code === 'RP_TEAM_PREVIEW_HANDOFF_UNRESOLVED'
+          issues.push({
+            code: unresolved ? 'incoming-handoff-unresolved' : 'incoming-handoff-invalid',
+            severity: unresolved ? 'warning' : 'error',
+            handoffError: error?.code, message: error.message
+          })
+        }
+      }
       const knownIds = new Set(normalized.agents.map(agent => agent.id))
       const unknownManualIds = [...new Set(manualAgentIds)].filter(agentId => !knownIds.has(agentId))
       if (unknownManualIds.length) issues.push({ code: 'unknown-manual-agent', severity: 'warning', agentIds: unknownManualIds })
@@ -92,6 +107,7 @@ export function createAuthorToolsApi({ ctx, store, stateStore, getOptions, readS
         ? readCooldownMarkers(id, snapshot.activeInputMessageIds ?? []) : undefined
       const members = normalized.agents.map(agent => previewMember({
         agent, config: normalized, snapshot: previewSnapshot, initialState, inputText, cooldownMarkers,
+        incoming: previewIncoming?.to === agent.id ? previewIncoming : undefined,
         manualAgentIds: new Set(manualAgentIds.filter(agentId => knownIds.has(agentId)))
       }))
       if (previewBusy) {
@@ -125,7 +141,18 @@ export function createAuthorToolsApi({ ctx, store, stateStore, getOptions, readS
   return Object.freeze(api)
 }
 
-function previewMember({ agent, config, snapshot, initialState, inputText, manualAgentIds, cooldownMarkers }) {
+function previewIncomingHandoff(config, input, currentInput) {
+  const allowed = ['from', 'to', 'handoffId', 'summary', 'data']
+  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !allowed.includes(key)) ||
+      ['from', 'to', 'handoffId'].some(key => typeof input[key] !== 'string' || !input[key].trim()) ||
+      (input.summary !== undefined && typeof input.summary !== 'string') ||
+      (Object.hasOwn(input, 'data') && !isJsonValue(input.data))) {
+    throw teamError('RP_TEAM_INVALID_REQUEST', 'incoming must identify a configured from, to and handoffId, with optional summary and JSON data')
+  }
+  return createCommunication(config, { run: { currentInput } }).previewRequest(input)
+}
+
+function previewMember({ agent, config, snapshot, initialState, inputText, manualAgentIds, cooldownMarkers, incoming }) {
   const dynamic = []
   const reasons = []
   // Structured counterpart of `reasons`, so a client can explain each trigger in its own language.
@@ -136,8 +163,23 @@ function previewMember({ agent, config, snapshot, initialState, inputText, manua
     currentInput: inputText,
     worldState: stateNamespaces.world ?? {}
   })
-  const projection = projectAgentContext(agent, sources, { messages: [], drafts: [] })
-  const missingSelections = missingContextSelections(agent, sources)
+  const scopedRecords = projectAgentKnowledge(agent, {
+    config, requestData: incoming?.request?.data, characterName: snapshot.context?.characterName,
+    stateAvailable: initialState !== null, readState: (namespace, path) => selectPointer(stateNamespaces[namespace], path)
+  })
+  const stateSnapshot = projectStateSnapshot(agent, config.state.definitions, stateNamespaces)
+  const projection = projectAgentContext(agent, sources, { messages: [], drafts: [], scopedRecords, stateSnapshot })
+  const missingSelections = missingContextSelections(agent, sources, { scopedRecords, stateSnapshot })
+  const citationHandoffs = config.agents.flatMap(sender => (sender.communication.handoffs ?? [])
+    .filter(rule => rule.to === agent.id && rule.citations).map(rule => ({ from: sender.id, handoffId: rule.id })))
+  if (incoming?.citationCatalog) {
+    projection.sources.citation_catalog = incoming.citationCatalog
+  } else if (citationHandoffs.length) {
+    missingSelections.push({
+      type: 'citation_catalog', handoffs: citationHandoffs, reasonCode: 'request-citations-unresolved',
+      reason: 'Incoming handoff data is needed for the citation catalog.'
+    })
+  }
   for (const selection of agent.context.sources) {
     if (DYNAMIC_CONTEXT_SOURCES.has(selection.type)) {
       dynamic.push(`${SOURCE_LABELS[selection.type]} will depend on messages or drafts created during the run; none are fabricated in this preview.`)

@@ -1,12 +1,12 @@
-import { buildAgentContext } from './context-policy.mjs'
-import { projectDraftLaneMessage, scopedDraftLane, scopedDraftPremiseEvidence, scopedDraftSceneEvidence, scopedReviewEvidence, scopedReviewPrompt } from './lived-history-review.mjs'
-import { draftPassageChoices, scopedDraftOutcomes } from './lived-history-publication.mjs'
+import { extensions } from './extensions/index.mjs'
+import { buildAgentContext, selectPointer } from './context-policy.mjs'
 import { setPointerValue } from './context-world-adapter.mjs'
-import { describeStateToolAccess } from './state-store.mjs'
+import { describeStateToolAccess, projectStateValueForAgent } from './state-store.mjs'
+import { projectScopedRecords, resolveKnowledgeSubjects } from './knowledge-scopes.mjs'
+import { citationCatalogContext } from './citations.mjs'
+import { publishedSourceCatalog } from './provenance.mjs'
 import { describeValueSchema } from '../shared/value-schema.mjs'
-import { createLivedHistoryPackSource, primeLivedHistoryPackReaders } from './lived-history-pack.mjs'
-import { simulationGroundChoiceIds } from './lived-history-sim-evidence.mjs'
-import { createLivedHistoryWorldFacts, focusLivedHistoryWorldContext, focusedWorldPrompt } from './lived-history-world.mjs'
+import { renderHandoffPrompt } from '../shared/handoff-prompt.mjs'
 
 /** Build the host context categories from a captured roleplay snapshot. */
 export function projectAvailableSources(context, { currentInput, attachments = [], worldState = {} } = {}) {
@@ -82,6 +82,77 @@ export function makeSources(run, conversation) {
   return projectAvailableSources(context, { currentInput: run.currentInput, attachments: run.attachments })
 }
 
+/** Resolve explicit state fields without widening the access of a state read tool. */
+export function projectStateSnapshot(agent, definitions, state) {
+  return ({ namespace, path }) => {
+    if (!definitions.some(definition => definition.namespace === namespace && pathWithin(definition.path, path))) {
+      return { missing: { reason: 'The selected state path is not declared.' } }
+    }
+    if (!describeStateToolAccess(agent, [{ namespace, path }])[0]?.read) {
+      return { missing: { reason: 'The selected state path is not readable by this member.' } }
+    }
+    const value = projectStateValueForAgent(agent, namespace, path, selectPointer(state?.[namespace], path))
+    return value === undefined ? { missing: { reason: 'The selected state path has no value in this snapshot.' } }
+      : { value: { namespace, path, value } }
+  }
+}
+
+/** Resolve each declared scope using only the state and incoming data already available to this member. */
+export function projectAgentKnowledge(agent, { config, readState, stateAvailable = true, requestData, characterName }) {
+  const projections = new Map()
+  for (const selection of agent.context.sources) {
+    if (selection.type !== 'scoped_records') continue
+    const scope = config.knowledge.scopes.find(item => item.id === selection.scope)
+    const collection = config.memory.collections.find(item => item.id === scope.collection)
+    const subjects = resolveKnowledgeSubjects(selection.subjects, { requestData, characterName })
+    let missing
+    if (!subjects?.length) {
+      if (selection.subjects.fromRequest !== undefined) {
+        const reason = requestData === undefined ? 'Incoming handoff data is needed for this scope.'
+          : 'The selected incoming handoff path does not contain a subject name or list of subject names.'
+        missing = { reasonCode: 'request-subjects-unresolved', reason, path: selection.subjects.fromRequest }
+      } else missing = { reasonCode: 'character-unresolved', reason: 'The current snapshot has no character name.' }
+    } else if (!stateAvailable) {
+      missing = { reasonCode: 'state-unavailable', reason: 'The saved state snapshot is unavailable.' }
+    }
+    if (missing) {
+      projections.set(selection, { missing })
+      continue
+    }
+    const { namespace, path } = collection
+    const records = readState(namespace, path)
+    if (!Array.isArray(records)) {
+      projections.set(selection, { missing: { reasonCode: 'collection-unavailable', reason: 'The configured collection is unavailable to this member.', path } })
+      continue
+    }
+    const subjectMaps = Object.fromEntries((scope.subjectMaps ?? []).map(map => [map.path, readState(namespace, map.path)]))
+    const readable = target => projectStateValueForAgent(agent, namespace, target, true) === true
+    const value = projectScopedRecords(scope, subjects, records, subjectMaps, {
+      isReadable: (index, relativePath) => readable(path + '/' + index + relativePath),
+      isSubjectReadable: readable
+    })
+    projections.set(selection, { value })
+  }
+  return selection => projections.get(selection)
+}
+
+/** Published history can be selected in either scope. Avoid counting the same authorized projection twice. */
+export function selectedPublishedSources(agentContext) {
+  const rows = value => (Array.isArray(value) ? value : [value])
+    .filter(item => item?.role === 'assistant' && typeof item.content === 'string')
+  const full = rows(agentContext.sources.full_history)
+  const recent = rows(agentContext.sources.recent_history)
+  const remaining = new Map()
+  for (const { content } of full) remaining.set(content, (remaining.get(content) ?? 0) + 1)
+  const additional = recent.filter(({ content }) => {
+    const count = remaining.get(content) ?? 0
+    if (!count) return true
+    remaining.set(content, count - 1)
+    return false
+  })
+  return publishedSourceCatalog([...full, ...additional])
+}
+
 export function createChildContextData({ run, agent, stateStore, activation }) {
   const transaction = { conversationId: run.conversationId, runId: run.runId }
   const activationState = stateStore.snapshot(transaction)
@@ -89,112 +160,50 @@ export function createChildContextData({ run, agent, stateStore, activation }) {
   const stateToolAccess = describeStateToolAccess(agent, run.config.state.definitions)
   const requestId = activation?.requestId
   const request = requestId && !activation.resumeFromRequestId && run.communication.getRequest?.(requestId)
-  if (request?.to === agent.id && request.scopedReview) {
-    const messages = run.communication.allMessages().filter(message =>
-      message.type === 'request' && message.requestId === requestId && message.to === agent.id)
-    const reviewer = { ...agent, context: { sources: agent.context.sources.filter(source => source.type === 'agent_messages') } }
-    const agentContext = projectAgentContext(reviewer, {}, { messages })
-    const currentMessage = Array.isArray(agentContext.sources.agent_messages)
-      ? agentContext.sources.agent_messages.find(message => message?.requestId === requestId)
-      : undefined
-    const draftLane = scopedDraftLane(request, agent)
-    if (currentMessage && draftLane) agentContext.sources.agent_messages = [projectDraftLaneMessage(currentMessage, draftLane)]
-    const evidence = draftLane === 'fact' ? [] : scopedReviewEvidence(request.compactReview, currentMessage, { run, agent, stateStore })
-    if (evidence.length) {
-      agentContext.sources.review_evidence = evidence
-      agentContext.categories.push('review_evidence')
-    }
-    if (currentMessage && (draftLane || agent.execution?.livedHistoryDialoguePremises)) {
-      const cues = scopedDraftSceneEvidence(request, run)
-      if (cues.length) {
-        agentContext.sources.review_scene_cues = cues
-        agentContext.categories.push('review_scene_cues')
-      }
-    }
-    if (currentMessage && request.compactReview === 'draft' && draftLane !== 'presentation' && agent.execution?.livedHistoryIndependentPremises) {
-      agentContext.sources.review_independent_facts = scopedDraftPremiseEvidence(currentMessage, { run, agent, stateStore })
-      agentContext.categories.push('review_independent_facts')
-    }
-    let draftPassages
-    if (currentMessage && request.compactReview === 'draft' && !draftLane && request.writerPresentation === undefined && agent.execution?.livedHistoryReviewPresentation) {
-      const outcomes = scopedDraftOutcomes(run, agent, stateStore, request)
-      const draft = currentMessage.data?.draft
-      if (agent.execution.livedHistoryPassageChoices && agent.execution.livedHistoryDirectDraftReview && typeof draft === 'string') {
-        draftPassages = draftPassageChoices(draft, outcomes)
-        const { draft: _draft, ...data } = currentMessage.data
-        agentContext.sources.agent_messages = [{ ...currentMessage, data }]
-        agentContext.sources.review_passages = draftPassages.choices.map(({ id, text }) => [id, text])
-        agentContext.categories.push('review_passages')
-      }
-      agentContext.sources.review_outcomes = draftPassages?.outcomes ?? outcomes
-      agentContext.categories.push('review_outcomes')
-    }
-    return { activationState, activationVersions, stateToolAccess: [], agentContext, attachments: [], scopedReview: request.compactReview,
-      draftLane, draftPassages, writerPresentationReview: request.writerPresentation !== undefined }
+  const handoffId = request?.to === agent.id && request.mode !== 'notify' ? request.handoffId : undefined
+  const citation = handoffId && run.communication.citationBindingFor?.(requestId)
+  const scopedRecords = projectAgentKnowledge(agent, {
+    config: run.config, requestData: handoffId ? request.request?.data : undefined, characterName: run.sources?.character_card?.name,
+    readState: (namespace, path) => projectStateValueForAgent(agent, namespace, path, selectPointer(activationState[namespace], path))
+  })
+  const scoped = extensions.context.scopedContext({ run, agent, stateStore, request, requestId, activationState, activationVersions, scopedRecords })
+  if (scoped) {
+    if (citation) attachCitationCatalog(scoped.agentContext, citation.catalog)
+    return { ...scoped, handoffId }
   }
   const worldState = authorizedWorldState(run, agent, stateStore)
   const sources = {
     ...run.sources, hidden_state: worldState, long_memory: worldState,
     scene_state: worldState.variables?.scene ?? {}
   }
-  let messages = run.communication.allMessages()
-  if (request?.simulation && agent.execution?.livedHistoryGroundChoices && simulationGroundChoiceIds(request.request.data).length) {
-    messages = messages.filter(message => message.type === 'request' && message.requestId === requestId && message.to === agent.id)
-      .map(message => {
-        const people = Object.fromEntries(Object.entries(message.data.people).map(([who, { ground_refs, ...material }]) => [who, material]))
-        return { ...message, data: { ...message.data, people } }
-      })
-  }
-  const agentContext = projectAgentContext(agent, sources, { messages, drafts: run.drafts })
-  primeLivedHistoryPackReaders({ run, agent, stateStore, versions: activationVersions })
-  const worldFacts = createLivedHistoryWorldFacts({ run, agent, stateStore })
-  if (worldFacts) {
-    agentContext.sources.world_facts = worldFacts
-    agentContext.categories.push('world_facts')
-  }
-  const focusedWorld = agent.execution?.livedHistoryFocusedWorld === true && request?.to === agent.id &&
-    request.handoffId === 'ask-world' && request.request?.data?.mode === '裁定'
-  if (focusedWorld) focusLivedHistoryWorldContext(agentContext, requestId)
-  const packSource = createLivedHistoryPackSource({ run, agent, stateStore, activation, versions: activationVersions })
-  if (packSource) agentContext.sources.material_selection = packSource.selection
-  const chronicle = agent.execution?.livedHistoryPhase === 'chronicleProvenance'
-  const opening = chronicle && run.currentInput?.startsWith('【开卷】')
-  const chronicleSources = chronicle ? scopeChronicleHistory(agentContext, opening) : undefined
-  const attachments = chronicle && !opening ? [] : structuredClone(selectedAgentAttachments(agent, run.attachments))
+  const messages = extensions.context.selectMessages({ run, agent, request, requestId })
+  const stateSnapshot = projectStateSnapshot(agent, run.config.state.definitions, activationState)
+  const agentContext = projectAgentContext(agent, sources, { messages, drafts: run.drafts, scopedRecords, stateSnapshot })
+  if (citation) attachCitationCatalog(agentContext, citation.catalog)
+  const { suppressAttachments, ...extra } = extensions.context.extendContext({
+    run, agent, stateStore, activation, activationVersions, request, requestId, agentContext
+  })
+  const attachments = suppressAttachments ? [] : structuredClone(selectedAgentAttachments(agent, run.attachments))
   return {
-    activationState, activationVersions, stateToolAccess, agentContext, attachments,
-    ...(packSource ? { packSource } : {}), ...(chronicle ? { chronicleSources } : {}), ...(focusedWorld ? { focusedWorld } : {})
+    activationState, activationVersions, stateToolAccess, agentContext, attachments, handoffId,
+    ...extra
   }
 }
 
-function scopeChronicleHistory(agentContext, opening) {
-  const { sources } = agentContext
-  const history = Array.isArray(sources.recent_history) ? sources.recent_history : []
-  const published = opening ? [] : history
-    .filter(message => message?.role === 'assistant' && typeof message.content === 'string' && message.content.trim())
-    .map((message, index) => ({ id: `published-${index + 1}`, text: message.content }))
-  const omitted = new Set(['recent_history', 'full_history', ...(!opening ? ['current_input'] : [])])
-  for (const category of omitted) delete sources[category]
-  agentContext.categories = agentContext.categories.filter(category => !omitted.has(category))
-  if (!opening) {
-    sources.chronicle_sources = published
-    agentContext.categories.push('chronicle_sources')
-  }
-  return published
+function attachCitationCatalog(agentContext, catalog) {
+  agentContext.sources.citation_catalog = citationCatalogContext(catalog)
+  agentContext.categories.push('citation_catalog')
 }
 
 export function childPolicy(agent, run, activation, pendingChildren) {
   const packet = pendingChildren && [...pendingChildren.values()].find(item => item.agentId === agent.id && item.activationNo === activation)
   const context = packet?.agentContext?.sources ?? {}
   const policy = [
-    `You are configured agent “${agent.name}” (id ${agent.id}) for run ${run.runId}, activation ${activation}.`,
-    packet?.scopedReview ? scopedReviewPrompt(agent.systemPrompt, packet.scopedReview, { directDraftReview: agent.execution?.livedHistoryDirectDraftReview === true,
-      passageChoices: Boolean(packet.draftPassages), independentPremises: agent.execution?.livedHistoryIndependentPremises === true,
-      draftLane: packet.draftLane })
-      : agent.execution?.livedHistoryFocusedWorld ? focusedWorldPrompt(agent.systemPrompt, packet?.focusedWorld) : agent.systemPrompt,
-    packet?.focusedWorld
-      ? 'Use the current adjudication packet first. When a missing fact can change this beat, read only the necessary excerpt from an authorized source with rp_team_read_context or rp_team_search_context. Do not infer access to anything else.'
-      : 'Use only the context categories explicitly supplied below. Do not infer or request access to omitted parent history, role cards, hidden state, variables, world books, or attachments.',
+    // No run id here: the system message stays identical across turns, so the provider can cache it.
+    `You are configured agent “${agent.name}” (id ${agent.id}).`,
+    renderHandoffPrompt(extensions.context.resolveSystemPrompt(agent, packet), packet?.handoffId),
+    extensions.context.contextGuidance(packet, run.config) ??
+      'Use only the context categories explicitly supplied below. Do not infer or request access to omitted parent history, role cards, hidden state, variables, world books, or attachments.',
     `Agent context categories: ${Object.keys(context).join(', ') || '(none)'}.`,
     teamToolGuidance(agent, run, packet),
     agent.id === run.outputAgentId && agent.outputAuthority.user
@@ -205,17 +214,8 @@ export function childPolicy(agent, run, activation, pendingChildren) {
 }
 
 function teamToolGuidance(agent, run, packet) {
-  if (packet?.scopedReview === 'draft' && agent.execution?.livedHistoryDirectDraftReview) {
-    const fields = agent.execution.livedHistoryReviewPresentation && !packet.writerPresentationReview ? 'pass, issues, presentation' : 'pass, issues'
-    return `Use only the current draft, adjudication and supplied evidence. Submit one verdict using rp_team_submit_internal({ ${fields} }). The host ends the activation on an accepted verdict.`
-  }
-  if (packet?.scopedReview) return 'The host prepared the complete material for this review. Use only the current request and its attached evidence. Submit one verdict using rp_team_submit_internal({ summary, data: { pass, issues } }). The host ends the activation on an accepted verdict.'
-  if (packet?.focusedWorld) return 'Start with rp_team_world_start and finish with rp_team_world_submit. They validate against the authorized state definitions. Ask-file returns its ref; use {"$ref":"ask-file#1","pointer":"/groups"} (your actual ref) to forward its groups. Additional source tools read only the configured character_card, worldbook or recent_history projections. Use existing state and memory tools only for a concrete missing fact or current version.'
-  if (packet?.simulation) return 'Submit the complete simulation once with rp_team_submit_internal({ summary, data: { beats, stateOps } }). The host checks and stages stateOps and supplies each beat’s wrote field. Use only the assigned material packet. There are no direct state or collaboration tools in this activation.'
-  if (packet?.chronicleSource) return 'Use the prepared chronicle_material and submit once using rp_team_submit_internal({ summary, data: { state, events } }). The host validates and stages the batch. The accepted submission ends the activation.'
-  if (agent.execution?.livedHistorySingleGroup && packet?.packSource?.present.length === 1) {
-    return 'The host prepared material_selection for the sole actor. Select evidence and immediately call rp_team_clerk_single_group once. The host handles simulation, retries, configured review and the final handoff.'
-  }
+  const guidance = extensions.context.toolGuidance(agent, packet, run.config)
+  if (guidance) return guidance
   const lines = [`Team tools for ${agent.id}:`]
   lines.push('Use rp_team_read_context({ source, path }) or rp_team_search_context({ source, query }) to inspect only your configured context. Read authorized file contents with rp_team_read_attachment({ index, offset }). Paths are relative to the filtered packet. ElecKoi native product tools and update_roleplay_plan are unavailable; do not use them. Write variables/settings through declared world state paths with rp_team_write_state, never host tools.')
   const targets = run.communication.targetsFor(agent.id)
@@ -228,10 +228,16 @@ function teamToolGuidance(agent, run, packet) {
       : 'You have no authorized rp_team_send targets.')
     const outboundHandoffs = Array.isArray(targets.handoffs) ? targets.handoffs : (agent.communication.handoffs ?? [])
     if (outboundHandoffs.length) {
-      lines.push(`Configured handoffs: ${outboundHandoffs.map(formatHandoff).join(' ')}`)
+      lines.push(`Configured handoffs: ${outboundHandoffs.map(handoff => formatHandoff(handoff, run.config)).join(' ')}`)
       lines.push('Use the exact handoffId for a configured target. A target with declared handoffs cannot be called by omitting handoffId. Use rp_team_send({ to, handoffId, summary, data }) for notify; use rp_team_request({ to, handoffId, summary, data }) for await/resume. Legacy body calls remain available only where no handoff contract applies.')
       lines.push('Handoff modes: notify sends a message and returns immediately without scheduling the target; await blocks this native tool call, then resumes this same Session with the target’s validated terminal {summary,data}; resume queues a later activation after this activation and the target finish. The target’s terminal result is delivered back automatically; do not poll, add an after dependency, or send an extra rp_team_send to return it.')
-      if (new Set(outboundHandoffs.filter(rule => rule.mode === 'await' && rule.parallel).map(rule => rule.to)).size > 1) {
+      if (outboundHandoffs.some(isGenericVerdictGroup)) {
+        lines.push('For a verdict group, use rp_team_request with one configured handoffId. The host runs the whole group and returns its combined verdict.')
+      }
+      if (outboundHandoffs.some(rule => rule.redo && !rule.extensionRole)) {
+        lines.push('For a handoff marked redo:true, use rp_team_request once. The host handles the configured retries and review.')
+      }
+      if (new Set(outboundHandoffs.filter(rule => rule.mode === 'await' && rule.parallel && !rule.redo && !isGenericVerdictGroup(rule)).map(rule => rule.to)).size > 1) {
         lines.push('Use rp_team_request_many({ requests: [{ to, handoffId, summary, data }, ...] }) for independent await handoffs marked parallel:true to distinct agents. Start them in one call when their inputs are ready. Its results follow the input order and each has a handoffId, status and a successful {summary,data} result or {error: {code,message}}. Keep a handoff that needs another result in a later call.')
       }
       lines.push('Handoff selectors project the {summary,data} envelope: omitted selectors pass the whole envelope, an empty selector list passes no fields, and a non-empty list passes only those JSON Pointer fields.')
@@ -298,17 +304,28 @@ function teamToolGuidance(agent, run, packet) {
 
 function formatStatePath({ namespace, path }) { return JSON.stringify({ namespace, path }) }
 
-function formatHandoff(value) {
+function isGenericVerdictGroup(handoff) {
+  return Boolean(handoff.group && !handoff.extensionRole)
+}
+
+function verdictGuidance(handoff) {
+  if (!handoff.verdict || handoff.extensionRole) return {}
+  return { verdict: handoff.verdict, ...(handoff.group ? { group: handoff.group } : {}) }
+}
+
+function formatHandoff(value, config) {
   const handoff = value?.handoff ?? value
   return JSON.stringify({
     id: handoff.id, to: handoff.to, mode: handoff.mode,
-    ...(handoff.materialPack
-      ? { materialPack: true, requestData: 'Submit the material-selection sheet from your instructions. The host supplies all packet fields from authorized originals.' }
-      : { requestSchema: handoff.requestSchema, requestSelectors: handoff.requestSelectors }),
+    ...(extensions.handoffs.handoffMode(handoff, 'materialPack')
+      ? extensions.handoffs.materialPackGuidance(config)
+      : { requestSchema: handoff.requestSchema, requestSelectors: extensions.handoffs.authoredReviewSelectors(handoff) }),
     responseSchema: handoff.responseSchema, responseSelectors: handoff.responseSelectors,
     timeoutMs: handoff.timeoutMs, onFailure: handoff.onFailure,
     ...(handoff.references ? { references: true } : {}), ...(handoff.terminal ? { terminal: true } : {}),
-    ...(handoff.parallel ? { parallel: true } : {})
+    ...(handoff.parallel ? { parallel: true } : {}),
+    ...(handoff.redo && !handoff.extensionRole ? { redo: true } : {}),
+    ...verdictGuidance(handoff)
   })
 }
 
@@ -317,15 +334,17 @@ function formatIncomingHandoff(value) {
   return JSON.stringify({
     from: value.from, id: handoff.id, mode: handoff.mode,
     requestSchema: handoff.requestSchema, responseSchema: handoff.responseSchema,
-    requestSelectors: handoff.requestSelectors, responseSelectors: handoff.responseSelectors,
+    requestSelectors: extensions.handoffs.authoredReviewSelectors(handoff), responseSelectors: handoff.responseSelectors,
     timeoutMs: handoff.timeoutMs, onFailure: handoff.onFailure,
-    ...(handoff.references ? { references: true } : {}), ...(handoff.terminal ? { terminal: true } : {})
+    ...(handoff.references ? { references: true } : {}), ...(handoff.terminal ? { terminal: true } : {}),
+    ...verdictGuidance(handoff)
   })
 }
 
 export function childPrompt(agent, run, agentContext, activationNo, pendingChildren) {
   return [{ type: 'text', text: [
-    childPolicy(agent, run, activationNo, pendingChildren),
+    // The member's instructions already reach it as the scoped system-prompt section; only the run identity is new here.
+    `You are configured agent “${agent.name}” (id ${agent.id}) for run ${run.runId}, activation ${activationNo}.`,
     'Filtered context packet:', JSON.stringify(agentContext.sources, null,
       agentContext.sources.world_last_beat || agentContext.sources.world_source_lookup || agentContext.sources.review_passages ? undefined : 2)
   ].join('\n\n') }]

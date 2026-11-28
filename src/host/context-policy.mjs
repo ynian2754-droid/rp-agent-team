@@ -14,7 +14,7 @@ const SOURCE_KEYS = Object.freeze({
 })
 
 /** Materializes only the context categories explicitly selected for one agent. */
-export function buildAgentContext(agent, availableSources, { messages = [], drafts = [] } = {}) {
+export function buildAgentContext(agent, availableSources, { messages = [], drafts = [], scopedRecords, stateSnapshot } = {}) {
   const sources = {}
   const categories = []
   const projections = new Map()
@@ -28,6 +28,16 @@ export function buildAgentContext(agent, availableSources, { messages = [], draf
     seen.add(key)
     seenSelections.set(category, seen)
     selectionCounts.set(category, (selectionCounts.get(category) ?? 0) + 1)
+    if (category === 'scoped_records' || category === 'state_snapshot') {
+      const value = (category === 'scoped_records' ? scopedRecords : stateSnapshot)?.(selection)?.value
+      if (value !== undefined) {
+        const items = projections.get(category) ?? []
+        items.push(value)
+        projections.set(category, items)
+        if (!categories.includes(category)) categories.push(category)
+      }
+      continue
+    }
     const base = category === 'agent_messages' ? filterMessages(agent, messages, selection.agentIds)
       : category === 'drafts' ? filterDrafts(agent, drafts, selection.agentIds)
         : { value: readSource(availableSources, category), origin: readSource(availableSources, category) }
@@ -56,6 +66,15 @@ export function buildAgentContext(agent, availableSources, { messages = [], draf
     if (!categories.includes(category)) categories.push(category)
   }
   for (const [category, selected] of projections) {
+    if (category === 'state_snapshot') {
+      sources[category] = structuredClone(selected)
+      continue
+    }
+    if (category === 'scoped_records') {
+      // Different scopes and subject groups may contain different views of the same row.
+      sources[category] = structuredClone(selected.length === 1 ? selected[0] : selected)
+      continue
+    }
     sources[category] = selectionCounts.get(category) === 1
       ? structuredClone(selected[0].value)
       : mergeSelectedPaths(selected)
@@ -141,7 +160,7 @@ function readSource(sources, category) {
 }
 
 /** Report configured context selections that cannot be projected from the supplied snapshot. */
-export function missingContextSelections(agent, availableSources) {
+export function missingContextSelections(agent, availableSources, { scopedRecords, stateSnapshot } = {}) {
   const missing = []
   const seen = new Set()
   for (const selection of agent.context.sources) {
@@ -152,6 +171,16 @@ export function missingContextSelections(agent, availableSources) {
     // captured author snapshot. Their absence is represented as a dynamic
     // preview limitation by the caller, not a missing-source error.
     if (selection.type === 'agent_messages' || selection.type === 'drafts') continue
+    if (selection.type === 'scoped_records') {
+      const result = scopedRecords?.(selection)
+      if (result?.missing) missing.push({ type: selection.type, scope: selection.scope, ...result.missing })
+      continue
+    }
+    if (selection.type === 'state_snapshot') {
+      const result = stateSnapshot?.(selection)
+      if (result?.missing) missing.push({ ...selection, ...result.missing })
+      continue
+    }
     const source = readSource(availableSources, selection.type)
     const value = selection.selector === undefined ? source : selectPointer(source, selection.selector)
     if (value !== undefined) continue
@@ -207,7 +236,7 @@ function allows(configured, value) {
   return configured.includes('*') || configured.includes(value)
 }
 
-function selectPointer(value, pointer) {
+export function selectPointer(value, pointer) {
   if (pointer === '') return value
   if (typeof pointer !== 'string' || !pointer.startsWith('/')) {
     throw teamError('RP_TEAM_INVALID_CONTEXT_SELECTOR', `Context selector must be a JSON Pointer: ${pointer}`)

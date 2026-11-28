@@ -1,8 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { exportPreset, normalizeTeamConfig, parsePreset, teamError, usesChronicleProvenance, usesFastHandoffs, usesHandoffReferences, usesLivedHistoryFocusedHandoffs, usesLivedHistoryGroundRefs, usesLivedHistoryIndependentReview, usesLivedHistoryParallelReview, usesLivedHistoryPreparedPublication, usesLivedHistoryRefChoices, usesLivedHistoryTypedTurns, usesLivedHistoryTurnTools, usesOrderedMemoryAppend, usesParallelHandoffs, usesPreparedLivedHistory, usesTerminalHandoffs } from '../shared/schema.mjs'
-import { usesParameterInsertions, usesParameterStructure } from '../shared/author-parameters.mjs'
+import { exportPreset, normalizeTeamConfig, parsePreset, teamError } from '../shared/schema.mjs'
 
 const LIBRARY_VERSION = 1
 
@@ -32,12 +31,16 @@ export class PresetLibrary {
       ? latestVersion(preset)
       : preset.versions.find(item => item.version === requiredText(version, 'preset version'))
     if (!record) throw teamError('RP_TEAM_PRESET_VERSION_NOT_FOUND', `Unknown version ${String(version)} for preset ${key}`)
+    const config = normalizeTeamConfig(record.config)
+    const dependencies = !record.config.extensions && config.extensions
+      ? portablePreset(config).dependencies
+      : structuredClone(record.dependencies)
     return {
       id: key,
       version: record.version,
       hash: record.hash,
-      config: structuredClone(record.config),
-      dependencies: structuredClone(record.dependencies)
+      config,
+      dependencies
     }
   }
 
@@ -53,7 +56,10 @@ export class PresetLibrary {
       const current = own(presets, id)
       const existing = current?.versions.find(item => item.version === version)
       if (existing) {
-        if (existing.hash !== hash) throw teamError('RP_TEAM_PRESET_CONFLICT', `Preset ${id}@${version} is immutable and already has different content`)
+        // The legacy disk hash describes its original payload. Keep it while allowing an identical migrated import.
+        const matchesLegacy = existing.hash !== hash && !existing.config.extensions && normalized.extensions &&
+          stableJson(portablePreset(existing.config)) === stableJson(portable)
+        if (existing.hash !== hash && !matchesLegacy) throw teamError('RP_TEAM_PRESET_CONFLICT', `Preset ${id}@${version} is immutable and already has different content`)
         return this.get(id, version)
       }
       const record = {
@@ -134,27 +140,7 @@ export class PresetLibrary {
 }
 
 export function portablePreset(config) {
-  const portable = exportPreset(normalizeTeamConfig(config))
-  if (usesParameterStructure(portable.config.authorParameters)) portable.dependencies.minimumPluginVersion = '0.7.19'
-  else if (usesLivedHistoryParallelReview(portable.config)) portable.dependencies.minimumPluginVersion = '0.7.18'
-  else if (usesLivedHistoryIndependentReview(portable.config)) portable.dependencies.minimumPluginVersion = '0.7.17'
-  else if (usesLivedHistoryRefChoices(portable.config)) portable.dependencies.minimumPluginVersion = '0.7.16'
-  else if (usesLivedHistoryPreparedPublication(portable.config)) portable.dependencies.minimumPluginVersion = '0.7.15'
-  else if (usesLivedHistoryTypedTurns(portable.config)) portable.dependencies.minimumPluginVersion = '0.7.14'
-  else if (usesLivedHistoryFocusedHandoffs(portable.config)) portable.dependencies.minimumPluginVersion = '0.7.13'
-  else if (usesLivedHistoryGroundRefs(portable.config)) portable.dependencies.minimumPluginVersion = '0.7.12'
-  else if (usesLivedHistoryTurnTools(portable.config)) portable.dependencies.minimumPluginVersion = '0.7.11'
-  else if (usesOrderedMemoryAppend(portable.config)) portable.dependencies.minimumPluginVersion = '0.7.10'
-  else if (usesChronicleProvenance(portable.config)) portable.dependencies.minimumPluginVersion = '0.7.9'
-  else if (usesPreparedLivedHistory(portable.config)) portable.dependencies.minimumPluginVersion = '0.7.8'
-  else if (usesFastHandoffs(portable.config)) portable.dependencies.minimumPluginVersion = '0.7.7'
-  else if (usesParallelHandoffs(portable.config)) portable.dependencies.minimumPluginVersion = '0.7.6'
-  else if (usesTerminalHandoffs(portable.config)) portable.dependencies.minimumPluginVersion = '0.7.5'
-  else if (usesHandoffReferences(portable.config)) portable.dependencies.minimumPluginVersion = '0.7.4'
-  else if (usesParameterInsertions(portable.config.authorParameters)) portable.dependencies.minimumPluginVersion = '0.7.0'
-  else if (requires040(portable.config)) portable.dependencies.minimumPluginVersion = '0.4.0'
-  else if (requires030(portable.config)) portable.dependencies.minimumPluginVersion = '0.3.0'
-  return portable
+  return exportPreset(config)
 }
 
 export function presetLibraryPath(store, ctx) {
@@ -163,19 +149,6 @@ export function presetLibraryPath(store, ctx) {
   const home = process.env.DSH_HOME
   if (home) return join(home, 'plugins', 'rp-agent-team', 'presets.json')
   throw teamError('RP_TEAM_PRESET_LIBRARY_UNAVAILABLE', 'Preset library storage path is unavailable')
-}
-
-function requires030(config) {
-  return config.state.definitions.some(definition => definition.valueSchema !== undefined)
-    || config.agents.some(agent => (agent.communication.handoffs ?? []).length > 0)
-}
-
-function requires040(config) {
-  return (config.authorParameters ?? []).length > 0
-    || (config.memory?.collections ?? []).length > 0
-    || config.execution.budget !== undefined
-    || config.agents.some(agent => agent.triggers.some(trigger => ['periodic', 'state_changed', 'message_received', 'keyword'].includes(trigger.type)
-      || trigger.cooldownTurns !== undefined || trigger.id !== undefined))
 }
 
 function latestVersion(preset) { return preset.versions.at(-1) }

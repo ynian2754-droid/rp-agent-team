@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { simulationEvidenceCatalog, simulationGroundRefs } from '../src/host/lived-history-sim-evidence.mjs'
+import { simulationEvidenceCatalog, simulationGroundRefs } from '../src/host/extensions/lived-history/lived-history-sim-evidence.mjs'
 
 test('the visible actor packet distinguishes the three uses of a self key from prior conduct', () => {
   const actor = {

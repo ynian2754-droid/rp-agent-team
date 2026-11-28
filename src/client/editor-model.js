@@ -23,20 +23,82 @@ export function removeAgent(config, id) {
   const remaining = config.agents.filter(agent => agent.id !== id).map(agent => ({
     ...agent,
     execution: { ...agent.execution, after: agent.execution.after.filter(target => target !== id) },
-    communication: Object.fromEntries(Object.entries(agent.communication).map(([key, ids]) => [key, ids.filter(target => key === 'handoffs' ? target.to !== id : target !== id)])),
+    communication: Object.fromEntries(Object.entries(agent.communication).map(([key, links]) => {
+      if (key !== 'handoffs') return [key, links.filter(target => target !== id)]
+      const handoffs = links.filter(handoff => handoff.to !== id)
+      return [key, handoffs.length === links.length ? links : pruneHandoffReferences(handoffs)]
+    })),
     triggers: agent.triggers.filter(trigger => !referencesNamespace(trigger, `private:${id}`)).flatMap(trigger => {
       if (!trigger.from?.length) return [trigger]
       const from = trigger.from.filter(target => target !== id)
       // The host reads an empty `from` as "any member": removing the only allowed sender drops the trigger instead of widening it.
       return from.length ? [{ ...trigger, from }] : []
     }),
-    context: { ...agent.context, sources: agent.context.sources.map(source => source.agentIds ? { ...source, agentIds: source.agentIds.filter(target => target !== id) } : source) },
+    context: { ...agent.context, sources: agent.context.sources.filter(source => source.namespace !== `private:${id}`)
+      .map(source => source.agentIds ? { ...source, agentIds: source.agentIds.filter(target => target !== id) } : source) },
     statePermissions: agent.statePermissions.filter(rule => rule.namespace !== `private:${id}`)
   }))
-  const next = { ...config, agents: remaining, state: { ...config.state, definitions: config.state.definitions.filter(rule => rule.namespace !== `private:${id}`) } }
-  if (config.memory) next.memory = { collections: config.memory.collections.filter(row => row.namespace !== `private:${id}`) }
+  const next = removeMemoryCollections({ ...config, agents: remaining,
+    state: { ...config.state, definitions: config.state.definitions.filter(rule => rule.namespace !== `private:${id}`) }
+  }, (config.memory?.collections ?? []).filter(row => row.namespace === `private:${id}`).map(row => row.id))
   // Keep unresolved parameter references visible for the author instead of silently redirecting them.
   return config.output.agentId === id ? selectPublisher(next, remaining[0].id) : next
+}
+
+export function removeMemoryCollections(config, ids) {
+  if (!ids.length || !config.memory) return config
+  const removed = new Set(ids)
+  const next = { ...config, memory: { ...config.memory, collections: config.memory.collections.filter(row => !removed.has(row.id)) } }
+  if (removed.has(next.presentation?.collection)) delete next.presentation
+  return retainKnowledgeScopes(next, scope => !removed.has(scope.collection))
+}
+
+export function retainKnowledgeScopes(config, keep) {
+  if (!config.knowledge) return config
+  const scopes = config.knowledge.scopes.filter(keep)
+  if (scopes.length === config.knowledge.scopes.length) return config
+  const kept = new Set(scopes.map(scope => scope.id))
+  const removed = new Set(config.knowledge.scopes.filter(scope => !kept.has(scope.id)).map(scope => scope.id))
+  const agents = config.agents.map(agent => {
+    const sources = agent.context.sources.filter(source => source.type !== 'scoped_records' || !removed.has(source.scope))
+    return sources.length === agent.context.sources.length ? agent : { ...agent, context: { ...agent.context, sources } }
+  })
+  const next = { ...config, agents, knowledge: { ...config.knowledge, scopes } }
+  if (!scopes.length) delete next.knowledge
+  return next
+}
+
+/** Change one typed batch field without losing the author's other argument rules. */
+export function setBatchSubmitField(schema, field, enabled) {
+  const properties = { ...schema.properties }
+  if (enabled) {
+    if (Object.hasOwn(properties, field)) return schema
+    const string = { type: 'string' }
+    const writes = field === 'writes'
+    const fields = writes ? { namespace: string, path: string, value: { type: 'any' }, expectedVersion: { type: 'integer' } }
+      : { collectionId: string, key: string, record: { type: 'object' }, sourceId: string, quote: string }
+    properties[field] = { type: 'array', items: { type: 'object', properties: fields,
+      required: writes ? Object.keys(fields) : ['collectionId', 'record'] } }
+  } else delete properties[field]
+  return { ...schema, properties, ...(schema.required && { required: schema.required.filter(key => enabled || key !== field) }) }
+}
+
+export function pruneHandoffReferences(handoffs) {
+  const reviewers = new Set(handoffs.filter(handoff => handoff.mode === 'await' && handoff.verdict).map(handoff => handoff.id))
+  const counts = new Map()
+  for (const handoff of handoffs) {
+    const group = handoff.group?.trim()
+    if (group) counts.set(group, (counts.get(group) ?? 0) + 1)
+  }
+  return handoffs.map(handoff => {
+    let next = handoff
+    if (counts.get(handoff.group?.trim()) === 1) next = omitKeys(next, ['group'])
+    if (handoff.redo?.review && !reviewers.has(handoff.redo.review)) {
+      const { retryFailed } = handoff.redo
+      next = retryFailed > 0 ? { ...next, redo: { retryFailed } } : omitKeys(next, ['redo'])
+    }
+    return next
+  })
 }
 
 function referencesNamespace(value, namespace) {

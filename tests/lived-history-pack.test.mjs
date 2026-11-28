@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { buildLivedHistoryPack, createLivedHistoryPackSource, livedHistoryPackLog, primeLivedHistoryPackReaders } from '../src/host/lived-history-pack.mjs'
-import { createLivedHistoryWorldFacts, focusedWorldStartParameters, focusedWorldStartParametersWithSceneCues } from '../src/host/lived-history-world.mjs'
+import { buildLivedHistoryPack, createLivedHistoryPackSource, livedHistoryPackLog, primeLivedHistoryPackReaders } from '../src/host/extensions/lived-history/lived-history-pack.mjs'
+import { createLivedHistoryWorldFacts, focusedWorldStartParameters, focusedWorldStartParametersWithSceneCues } from '../src/host/extensions/lived-history/lived-history-world.mjs'
 import { childPolicy, createChildContextData } from '../src/host/agent-context.mjs'
-import { prepareReviewData, validateSimulationEvidence } from '../src/host/lived-history-review.mjs'
-import { restoreSimulationGroundRefs, simulationGroundChoiceIds } from '../src/host/lived-history-sim-evidence.mjs'
+import { prepareReviewData, validateSimulationEvidence } from '../src/host/extensions/lived-history/lived-history-review.mjs'
+import { restoreSimulationGroundRefs, simulationGroundChoiceIds } from '../src/host/extensions/lived-history/lived-history-sim-evidence.mjs'
 
 const namespace = 'shared'
 const know = (who, how = '目击', what) => ({ who, how, ...(what ? { what } : {}) })
@@ -84,7 +84,7 @@ test('a clerk picks evidence IDs and the host keeps originals while enforcing sh
 })
 
 test('current scene cues survive without a midpoint transition and only reach perceiving groups', () => {
-  const progress = '压缩条在最后一格前，上传按钮仍灰着。'
+  const progress = '抽屉贴着完整封签，还没拆开。'
   const ready = source({ data: { ...input, midbeat: [], sceneCues: [
     { content: progress, perceivers: ['甲'] },
     { content: '桌上的风扇仍在响。', perceivers: ['甲', '乙'] }
@@ -99,7 +99,7 @@ test('current scene cues survive without a midpoint transition and only reach pe
   assert.deepEqual(pick(['乙']).stimulus, [{ content: '桌上的风扇仍在响。', timing: '现在' }])
   const review = prepareReviewData('simulation', { packs: [solo], beats: [[{ who: '甲' }]] })
   assert.deepEqual(review.packs[0].stimulus, solo.stimulus)
-  assert.ok(!JSON.stringify(solo.stimulus).includes('上传按钮变亮'))
+  assert.ok(!JSON.stringify(solo.stimulus).includes('抽屉已经打开'))
 })
 
 test('the focused startup schema only requires cue decisions from opted-in world members', () => {

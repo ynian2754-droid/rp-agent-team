@@ -1,17 +1,13 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { createRpAgentTeam } from '../src/host/runtime.mjs'
 import { runFilePath } from '../src/host/run-persistence.mjs'
+import { withProductOpening } from '../src/host/runtime.mjs'
 import { readRequestRecords } from '../src/host/request-persistence.mjs'
 import { TEAM_DELIVERY_MODEL, TEAM_DELIVERY_PROVIDER } from '../src/host/delivery-adapter.mjs'
-import { createAgent, defaultTeamConfig } from '../src/shared/schema.mjs'
-
-const CONVERSATION_ID = 'native-hook-conversation'
-const ROOT_SESSION_ID = 'native-root-session'
-const INPUT_ID = 'native-input-message'
+import { createAgent, defaultTeamConfig, exportPreset, normalizeTeamConfig } from '../src/shared/schema.mjs'
+import { CONVERSATION_ID, ROOT_SESSION_ID, INPUT_ID, fixture } from './fixtures/native-turn.mjs'
 
 function nativeTurnReason(previousReason, decision, step) {
   if (decision.kind === 'reject') return { kind: 'blocked' }
@@ -20,535 +16,29 @@ function nativeTurnReason(previousReason, decision, step) {
   return undefined
 }
 
-function fixture({ receiptOutcome = 'pending', preparedTurn = 1, sessionListed = true,
-  stageGate, stageError, onStageRequest, receiptGate, onReceiptQuery, executeChild } = {}) {
-  const home = mkdtempSync(join(tmpdir(), 'rp-team-native-hooks-'))
-  const previousHome = process.env.DSH_HOME
-  process.env.DSH_HOME = home
-  const globalHooks = new Map()
-  const scopes = new Map()
-  const agents = new Map()
-  const nativeMembers = []
-  const sessionEvents = new Map()
-  const registeredAdapters = []
-  const stageCalls = []
-  const invokedTools = []
-  const childRequests = []
-  const concludedTurns = new Set()
-  const childContextReads = []
-  const childTasks = new Set()
-  const presetBindings = new Map()
-  const registeredPresetDefinitions = []
-  const nativePresetRegistrations = new Map()
-  const presetSelections = []
-  let nextChildId = 1
-  let seq = 4
-  let preparedAvailable = false
-  let preparedRoute
-  let rootStepSelection
-  let currentTurnLookups = 0
-  let runtime
-  let uninstallRuntimeHooks
-  let disposed = false
-  let rootAssistantAppended = false
-  let rootAssistantSeq
-  let receipt = { outcome: receiptOutcome }
-  let nativeTools
-  let prepared = {
-    conversationId: CONVERSATION_ID, sessionId: ROOT_SESSION_ID, operationId: 'prepared-op-1',
-    turn: preparedTurn, inputMessageId: INPUT_ID, inputEventSeq: 7, worldHash: 'world-hash-1',
-    model: { provider: 'frozen-provider', model: 'frozen-model', reasoningEffort: 'high' }
-  }
-  const inputMessage = {
-    id: INPUT_ID, role: 'user', content: [{ type: 'text', text: 'Continue from the doorway.' }],
-    source: { kind: 'user', rpcId: 'rpc-input-1' }
-  }
-  sessionEvents.set(ROOT_SESSION_ID, [
-    { type: 'user/message', seq: 1, data: { id: 'prior-user', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Earlier scene.' }] } },
-    { type: 'user/message', seq: 2, data: { id: 'runtime-context-history', role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'Injected context must not count.' }] } },
-    { type: 'assistant/message', seq: 3, data: { turn: 0, message: { id: 'prior-assistant', role: 'assistant', content: [{ type: 'text', text: 'A quiet arrival.' }] } } },
-    { type: 'user/message', seq: 4, data: { id: 'settled-history', role: 'user', source: { kind: 'subagent-settled', senderSessionId: 'native-child-1' }, content: [{ type: 'text', text: 'Child notice must not count.' }] } }
-  ])
-
-  function onHook(bucket, name, listener, options = {}) {
-    const list = bucket.get(name) ?? []
-    if (options.prepend) list.unshift(listener)
-    else list.push(listener)
-    bucket.set(name, list)
-    return () => {
-      const index = list.indexOf(listener)
-      if (index >= 0) list.splice(index, 1)
+test('the native hook lifetime owns the host publication route', async () => {
+  const active = new Set()
+  const f = fixture({ localDeliveryLifecycle: {
+    registerLocalDeliveryRoute(provider, model) {
+      const route = `${provider}/${model}`
+      assert.equal(active.has(route), false)
+      active.add(route)
+      return () => active.delete(route)
     }
+  } })
+  try {
+    assert.deepEqual([...active], [`${TEAM_DELIVERY_PROVIDER}/${TEAM_DELIVERY_MODEL}`])
+    f.runtime.install()
+    assert.equal(active.size, 1)
+  } finally {
+    await f.dispose()
   }
-
-  function scopeFor(key) {
-    let scope = scopes.get(key)
-    if (scope) return scope
-    const localTools = new Map()
-    const guards = []
-    const declarationFilters = []
-    const systemSections = []
-    const listeners = new Map()
-    const baseTools = [
-      { name: 'eleckoi_read_variables' },
-      { name: 'eleckoi_apply_variable_patch' },
-      { name: 'ordinary_extension_tool' }
-    ]
-    const tools = {
-      register(definition) {
-        localTools.set(definition.name, definition)
-        return () => localTools.delete(definition.name)
-      },
-      schemas() {
-        return [...baseTools, ...localTools.values()].filter(declaration => declarationFilters.every(accept => accept(declaration)))
-      },
-      restrictDeclarations(accept) {
-        declarationFilters.push(accept)
-        return () => { const index = declarationFilters.indexOf(accept); if (index >= 0) declarationFilters.splice(index, 1) }
-      },
-      guard(guard) {
-        guards.push(guard)
-        return () => { const index = guards.indexOf(guard); if (index >= 0) guards.splice(index, 1) }
-      },
-      async invoke(name, args = {}, agent, signal = new AbortController().signal) {
-        const execution = { name, agent, signal, concludeTurn: () => concludedTurns.add(agent.session.id) }
-        if (declarationFilters.some(accept => !accept(localTools.get(name) ?? { name }))) throw new Error(`Tool "${name}" is denied in this scope`)
-        for (const guard of guards) {
-          const denial = guard(execution)
-          if (denial) throw new Error(denial === true ? `Tool "${name}" is not authorized` : String(denial))
-        }
-        invokedTools.push({ sessionId: agent?.session?.id, name })
-        const tool = localTools.get(name)
-        if (!tool) return { inherited: true, name }
-        return await tool.execute(args, execution)
-      },
-      localTools, guards, declarationFilters
-    }
-    const ctx = {
-      tools,
-      systemPrompt: {
-        section(section) { systemSections.push(section); return () => { const i = systemSections.indexOf(section); if (i >= 0) systemSections.splice(i, 1) } },
-        getSectionOrder() { return 0 },
-        async assemble(assembly, context, next = async () => assembly) {
-          const listenersForEvent = listeners.get('system-prompt/assemble') ?? []
-          async function invoke(index) {
-            if (index >= listenersForEvent.length) return await next()
-            return await listenersForEvent[index](assembly, context, () => invoke(index + 1))
-          }
-          return await invoke(0)
-        }
-      },
-      on(name, listener, options) { return onHook(listeners, name, listener, options) },
-      effect() {},
-      async dispatch(name, event, next = async () => ({})) {
-        const listenersForEvent = listeners.get(name) ?? []
-        async function invoke(index) {
-          if (index < 0) return await next()
-          return await listenersForEvent[index](event, () => invoke(index - 1))
-        }
-        return await invoke(listenersForEvent.length - 1)
-      },
-      listeners
-    }
-    scope = { key, ctx, dispose() { for (const toolsRow of [...localTools.values()]) localTools.delete(toolsRow.name); listeners.clear() } }
-    scopes.set(key, scope)
-    return scope
-  }
-
-  const rootAgent = makeAgent(ROOT_SESSION_ID, 'root-scope', undefined, {
-    agentPreset: 'base-preset', disabledToolGroupIds: []
-  })
-  agents.set(ROOT_SESSION_ID, rootAgent)
-
-  const ctx = {
-    on(name, listener, options) { return onHook(globalHooks, name, listener, options) },
-    agents: { get: id => agents.get(String(id)) },
-    tools: { schemas: () => [{ name: 'eleckoi_read_variables' }, { name: 'eleckoi_apply_variable_patch' }] },
-    agentPresets: {
-      async list() { return [
-        { id: 'base-preset', name: 'Base preset' },
-        { id: 'member-preset', name: 'Member preset' },
-        ...[...nativePresetRegistrations.values()].map(({ id, name }) => ({ id, name }))
-      ] },
-      async acquireScope(id) {
-        assert.ok(['base-preset', 'member-preset'].includes(id))
-        return { key: `${id}-scope`, async [Symbol.asyncDispose]() {} }
-      },
-      async readDocument(id) {
-        assert.equal(id, 'member-preset')
-        return {
-          agentPreset: id, name: 'Member preset',
-          content: JSON.stringify([{ id: 'compaction-basic', config: { thresholdRatio: 0.9 } }])
-        }
-      },
-      async register(definition) {
-        registeredPresetDefinitions.push(structuredClone(definition))
-        if (nativePresetRegistrations.has(definition.id)) throw new Error(`Duplicate preset ${definition.id}`)
-        nativePresetRegistrations.set(definition.id, structuredClone(definition))
-        return async () => { nativePresetRegistrations.delete(definition.id) }
-      },
-      async resolve(id) {
-        if (!nativePresetRegistrations.has(id) && !['base-preset', 'member-preset'].includes(id)) {
-          throw new Error(`Unknown preset ${id}`)
-        }
-        return { id }
-      },
-      composedPreset(agentCtx) {
-        return presetBindings.get(String(agentCtx.scope))
-      },
-      async select(agent, id) {
-        presetBindings.set(String(agent.ctx.scope), id)
-        presetSelections.push({ sessionId: agent.session.id, agentPreset: id })
-        await agent.session.append('agent-preset/selected', { agentPreset: id })
-      }
-    },
-    agentTeams: {
-      listMembers: () => [...nativeMembers],
-      interrupt() {},
-      async spawnTeammate(root, specification) {
-        const childId = `native-child-${nextChildId++}`
-        const child = makeAgent(childId, `scope-${childId}`, root.session.id, { agentPreset: 'base-preset', disabledToolGroupIds: [] })
-        // DSH composes the parent Agent's current public preset onto the
-        // child before emitting agent/created. The immutable creation header
-        // can still contain the older preset ID.
-        presetBindings.set(String(child.ctx.scope), ctx.agentPresets.composedPreset(root.ctx))
-        nativeMembers.push({ id: childId, name: specification.name, description: specification.description })
-        agents.set(childId, child)
-        await emitGlobal('agent/created', { agent: child })
-        const task = new Promise(resolve => setImmediate(resolve)).then(async () => {
-          const childScope = scopeFor(child.ctx.scope)
-          await emitGlobal('agent/prepare-step', { agent: child, turn: 1, step: 1, signal: AbortSignal.timeout(2000) })
-          const selection = child.model.current()
-          const model = await childScope.ctx.dispatch('agent/request', { turn: 1 }, async () => ({ ...selection, temperature: 0.6 }))
-          assert.equal(model.provider, selection.provider)
-          assert.equal(model.model, selection.model)
-          assert.equal(model.reasoningEffort, selection.reasoningEffort)
-          const requestAssembly = await childScope.ctx.systemPrompt.assemble({
-            tools: childScope.ctx.tools.schemas()
-          }, { agent: child, scope: child.ctx.scope })
-          childRequests.push({ sessionId: childId, model, tools: requestAssembly.tools,
-            agentPreset: ctx.agentPresets.composedPreset(child.ctx) })
-          if (executeChild) {
-            await executeChild({ agent: child, invoke: (name, args) => childScope.ctx.tools.invoke(name, args, child),
-              concluded: () => concludedTurns.has(childId),
-              async stopWithDraft(text, finish = 'stop') {
-                await child.session.append('assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text }] },
-                  stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: finish } } }] })
-                await childScope.ctx.dispatch('agent/turn-stopping', { agent: child, turn: 1, signal: AbortSignal.timeout(2000) })
-              } })
-          } else if (childId === 'native-child-1') {
-            await assert.rejects(() => childScope.ctx.tools.invoke('eleckoi_apply_variable_patch', {}, child), /denied|not authorized/u)
-            childContextReads.push(await childScope.ctx.tools.invoke('rp_team_read_context', { source: 'worldbook' }, child))
-            childContextReads.push(await childScope.ctx.tools.invoke('rp_team_read_context', { source: 'recent_history' }, child))
-            // The member's own model request passes the llm/stream hook while its activation is running.
-            await dispatchLlmStream({ sessionId: childId, provider: model.provider, model: model.model,
-              messages: [{ role: 'user', content: 'member request' }] }, async () => ({}))
-            // DSH repeats a step whose tool arguments were malformed when the provider retryPolicy allows it.
-            await emitSessionEvent(child.session, { type: 'llm/retry', seq: seq++, data: {
-              retryId: 'retry-1', turn: 1, step: 1, provider: model.provider, mode: 'normal', retry: 1, maxRetries: 5, delayMs: 500,
-              failure: { code: 'MALFORMED_RESPONSE', message: 'Tool call "rp_team_submit_internal": Expected a comma after an array element' }
-            } })
-            await childScope.ctx.tools.invoke('rp_team_submit_internal', { summary: 'Observed the doorway.' }, child)
-            assert.equal(concludedTurns.has(childId), false, 'an ordinary internal result does not end a native turn')
-          } else {
-            await childScope.ctx.tools.invoke('rp_team_publish', { body: 'The door opened onto the rain-lit street.' }, child)
-          }
-          await emitSessionEvent(child.session, {
-            type: 'turn/end', seq: seq++, data: { turn: 1, reason: { kind: 'completed' } }
-          })
-        })
-        childTasks.add(task)
-        void task.finally(() => childTasks.delete(task))
-        return { member: { id: childId, name: specification.name } }
-      }
-    },
-    subagents: { async drainChildren(_root, ids) { assert.deepEqual(ids.length, 2) } },
-    sessionQuery: { async observeSession(sessionId) {
-      return { events: sessionEvents.get(String(sessionId)) ?? [], [Symbol.dispose]() {} }
-    } },
-    sessionController: { async cancel() { return { cancelled: true } } },
-    llm: {
-      registerAdapter(providers, adapter) {
-        registeredAdapters.push({ providers, adapter })
-        return () => undefined
-      },
-      listProviders: () => [{ id: 'frozen-provider' }],
-      listModels: () => [{ id: 'frozen-model', provider: 'frozen-provider' }],
-      async resolveModelInfo(provider, model) {
-        return { provider, id: model, reasoning: { efforts: [{ id: 'high' }] }, context: { contextWindow: 1000 } }
-      }
-    },
-    eleckoiConversationsApi: {
-      async list() {
-        return sessionListed ? [{ id: CONVERSATION_ID, runtimeSessionId: ROOT_SESSION_ID }] : []
-      },
-      preparedTurn({ sessionId }) {
-        return preparedRoute?.sessionId === sessionId ? structuredClone(preparedRoute) : null
-      },
-      async currentTurn(input = {}) {
-        currentTurnLookups++
-        if (!preparedAvailable) return null
-        if (input.conversationId && input.conversationId !== prepared.conversationId) return null
-        if (input.sessionId && input.sessionId !== prepared.sessionId) return null
-        return structuredClone(prepared)
-      },
-      async authorState(conversationId) {
-        assert.equal(conversationId, CONVERSATION_ID)
-        return {
-          currentVariableStateJson: '{"scene":{"mood":"quiet"}}', variableConfig: null,
-          editableSettingLibrary: {
-            groups: [{ id: 'group-1', name: 'Rules', metadata: { private: 'raw source detail' } }],
-            entries: [{ id: 'setting-1', groupId: 'group-1', title: 'Street', content: '{{weather}}' },
-              { id: 'unselected-setting', title: 'Other', content: 'raw sibling' }]
-          },
-          settingLibrary: { groups: [], entries: [{ id: 'setting-1', title: 'Street', content: 'Rain outside.' }] }
-        }
-      },
-      async details(conversationId) {
-        assert.equal(conversationId, CONVERSATION_ID)
-        return { metadata: {
-          characterId: 'synthetic-character', characterName: 'Aster',
-          characterPersona: { description: 'A careful traveler.', hiddenInstruction: 'must not leak by default' }
-        } }
-      },
-      async stageTurnState(input) {
-        stageCalls.push(structuredClone(input))
-        const ack = { outcome: 'pending', conversationId: input.conversationId, runId: input.runId, operationId: input.operationId }
-        receipt = { ...ack }
-        onStageRequest?.(structuredClone(input))
-        if (stageGate) await stageGate
-        if (stageError) throw stageError
-        return { ...ack }
-      },
-      async turnCommitStatus({ conversationId, runId }) {
-        onReceiptQuery?.()
-        if (receiptGate) await receiptGate
-        return { ...receipt, conversationId, runId, active: receipt.outcome === 'committed' }
-      },
-      async editCurrentState() { throw new Error('not used by this fixture') },
-      async stateEditStatus() { return { outcome: 'unknown' } },
-      async listStateEdits() { return { edits: [] } }
-    },
-    eleckoiConversationModelsApi: {
-      async current(conversationId) {
-        assert.equal(conversationId, CONVERSATION_ID)
-        return structuredClone(prepared.model)
-      }
-    }
-  }
-  nativeTools = ctx.tools
-  rootAgent.ctx.tools = nativeTools
-
-  function makeAgent(id, scope, parentSession, header = {}) {
-    if (!sessionEvents.has(id)) sessionEvents.set(id, [])
-    const session = {
-      id,
-      header: { ...(parentSession ? { parentSession } : {}), ...header },
-      snapshotEvents: () => [...(sessionEvents.get(id) ?? [])],
-      async append(type, data) {
-        await emitSessionEvent(session, { type, seq: seq++, data })
-      }
-    }
-    presetBindings.set(String(scope), header.agentPreset)
-    let selection = structuredClone(prepared.model)
-    return {
-      id, session, model: {
-        current: () => selection,
-        select(value) { selection = structuredClone(value) }
-      }, ctx: {
-        scope, effect() {}, tools: nativeTools,
-        systemPrompt: { section() { return () => undefined }, getSectionOrder() { return 0 } }
-      },
-      cancel() {}, whenIdle: async () => undefined
-    }
-  }
-
-  async function emitGlobal(name, ...args) {
-    const listeners = globalHooks.get(name) ?? []
-    for (const listener of listeners) await listener(...args)
-  }
-
-  async function dispatchPreStep(event, next = async () => ({ kind: 'enter', messages: event.messages })) {
-    const listeners = globalHooks.get('agent/pre-step') ?? []
-    async function invoke(index) {
-      if (index < 0) return await next()
-      return await listeners[index](event, () => invoke(index - 1))
-    }
-    return await invoke(listeners.length - 1)
-  }
-
-  async function dispatchLlmStream(options, next) {
-    const listeners = globalHooks.get('llm/stream') ?? []
-    async function invoke(index) {
-      if (index < 0) return await next()
-      return await listeners[index](options, () => invoke(index - 1))
-    }
-    return await invoke(listeners.length - 1)
-  }
-
-  async function emitSessionEvent(session, event) {
-    const events = sessionEvents.get(String(session.id)) ?? []
-    events.push(structuredClone(event))
-    sessionEvents.set(String(session.id), events)
-    for (const listener of globalHooks.get('session/event') ?? []) await listener(session, event)
-  }
-
-  function createRuntime() {
-    return createRpAgentTeam(ctx, {
-      defineTool: definition => definition,
-      parseYaml: JSON.parse,
-      stringifyYaml: JSON.stringify,
-      scopeOf: agentCtx => agentCtx.scope,
-      createScope: (agentCtx, key) => {
-        if (!agentCtx?.systemPrompt) throw new Error('cannot get property "systemPrompt" without inject')
-        assert.ok(agentCtx.tools, 'an Agent child scope must inherit the native tools injection')
-        return scopeFor(key)
-      }
-    })
-  }
-
-  runtime = createRuntime()
-  uninstallRuntimeHooks = runtime.install()
-
-  return {
-    ctx, rootAgent, scopes, registeredAdapters, stageCalls, childRequests, childContextReads, invokedTools,
-    registeredPresetDefinitions, presetSelections, presetBindings,
-    sessionEvents,
-    emitSessionEvent, dispatchPreStep, dispatchLlmStream,
-    get runtime() { return runtime },
-    get spawnCount() { return nextChildId - 1 },
-    get currentTurnLookups() { return currentTurnLookups },
-    async configure(config = defaultTeamConfig(), { enabled = true, expectedRevision = 0, parameterValues } = {}) {
-      if (config.agents?.[0] && !config.agents[0].context.sources.some(source => source.type === 'worldbook')) {
-        config.agents[0].context.sources.push({ type: 'worldbook' })
-      }
-      return await runtime.api.saveConfig({
-        conversationId: CONVERSATION_ID, expectedRevision,
-        enabled, config, parameterValues
-      })
-    },
-    async startRootTurn({ turn = prepared.turn, message = inputMessage } = {}) {
-      await emitGlobal('agent/created', { agent: rootAgent })
-      await emitSessionEvent(rootAgent.session, { type: 'turn/start', seq: seq++, data: { turn } })
-      preparedRoute = sessionListed && message.source?.kind === 'user' ? { ...prepared, turn } : undefined
-      if (sessionListed) rootAgent.model.select(prepared.model)
-      const signal = AbortSignal.timeout(2000)
-      await emitGlobal('agent/prepare-step', { agent: rootAgent, turn, step: 1, signal })
-      rootStepSelection = rootAgent.model.current()
-      const decision = await dispatchPreStep({
-        agent: rootAgent, turn, step: 1, messages: [message], signal
-      }, async () => ({ kind: 'enter', messages: [message] }))
-      if (decision.kind === 'enter' && decision.messages.length > 0) {
-        await emitSessionEvent(rootAgent.session, { type: 'step/start', seq: seq++, data: { turn, step: 1 } })
-      }
-      return { decision, message }
-    },
-    async prepareRootRequest({ turn = prepared.turn } = {}) {
-      const rootScope = scopeFor(rootAgent.ctx.scope)
-      const result = await rootScope.ctx.dispatch('agent/request', { turn }, async () => ({
-        ...rootStepSelection, temperature: 0.8, topP: 0.7, maxTokens: 150
-      }))
-      assert.equal(result.provider, rootStepSelection.provider)
-      assert.equal(result.model, rootStepSelection.model)
-      assert.equal(result.reasoningEffort, rootStepSelection.reasoningEffort)
-      return result
-    },
-    async runLocalDelivery({ messages = [{ role: 'user', id: INPUT_ID, content: 'Actual current input.' }], route, turn = prepared.turn } = {}) {
-      route ??= await this.prepareRootRequest({ turn })
-      if (route.provider !== TEAM_DELIVERY_PROVIDER || route.model !== TEAM_DELIVERY_MODEL) {
-        return { body: '', route }
-      }
-      await emitSessionEvent(rootAgent.session, {
-        type: 'system/message', seq: seq++, data: { turn, step: 1, message: { role: 'system', content: 'Committed system prompt.' } }
-      })
-      await emitSessionEvent(rootAgent.session, {
-        type: 'user/message', seq: prepared.inputEventSeq, data: inputMessage
-      })
-      preparedAvailable = true
-      await emitSessionEvent(rootAgent.session, {
-        type: 'request/header', seq: seq++, data: { header: { config: { provider: route.provider, model: route.model } } }
-      })
-      const options = {
-        sessionId: rootAgent.session.id, provider: route.provider, model: route.model,
-        requestId: 'native-local-request', messages, signal: new AbortController().signal
-      }
-      const source = registeredAdapters.at(-1).adapter.stream(options)
-      let body = ''
-      for await (const chunk of source) if (chunk.type === 'text-delta') body += chunk.text
-      await Promise.all([...childTasks])
-      return { body, route }
-    },
-    async appendRootAssistant(body = 'The door opened onto the rain-lit street.') {
-      if (rootAssistantAppended) return rootAssistantSeq
-      rootAssistantSeq = seq++
-      await emitSessionEvent(rootAgent.session, {
-        type: 'assistant/message', seq: rootAssistantSeq, data: {
-          turn: prepared.turn,
-          message: { id: 'native-assistant-message', role: 'assistant', content: [{ type: 'text', text: body }] }
-        }
-      })
-      rootAssistantAppended = true
-      return rootAssistantSeq
-    },
-    async commitRootTurn(body = 'The door opened onto the rain-lit street.', reason = { kind: 'completed' }) {
-      const assistantSeq = await this.appendRootAssistant(body)
-      receipt = {
-        outcome: 'committed', conversationId: CONVERSATION_ID, runId: stageCalls.at(-1)?.runId,
-        operationId: prepared.operationId, sessionId: ROOT_SESSION_ID, turn: prepared.turn,
-        inputMessageId: INPUT_ID, assistantMessageId: 'native-assistant-message', assistantSeq,
-        baseHash: 'world-hash-1', active: true
-      }
-      await emitSessionEvent(rootAgent.session, {
-        type: 'turn/end', seq: seq++, data: { turn: prepared.turn, reason }
-      })
-      for (let attempt = 0; attempt < 30; attempt++) {
-        const status = await runtime.api.getStatus({ conversationId: CONVERSATION_ID })
-        if (status.run?.phase === 'complete') return status
-        await new Promise(resolve => setTimeout(resolve, 5))
-      }
-      return await runtime.api.getStatus({ conversationId: CONVERSATION_ID })
-    },
-    setReceipt(value) { receipt = { ...value } },
-    setPreparedTurn(turn) {
-      prepared = { ...prepared, turn, inputEventSeq: seq + 1, operationId: `prepared-op-${turn}` }
-    },
-    dropPersistedTopLevelStageFlag(runId) {
-      const traceRoot = join(dirname(runtime.authoring.store.path), 'traces')
-      const path = runFilePath(traceRoot, CONVERSATION_ID, runId)
-      const row = JSON.parse(readFileSync(path, 'utf8'))
-      delete row.productCommitStaged
-      writeFileSync(path, `${JSON.stringify(row, null, 2)}\n`, 'utf8')
-    },
-    async restart() {
-      runtime = createRuntime()
-      await runtime.ready
-      uninstallRuntimeHooks = runtime.install()
-      return runtime
-    },
-    async crashRestart() {
-      const abandonedRuntime = runtime
-      uninstallRuntimeHooks?.()
-      runtime = createRuntime()
-      await runtime.ready
-      uninstallRuntimeHooks = runtime.install()
-      return abandonedRuntime
-    },
-    async dispose({ removeHome = true } = {}) {
-      if (disposed && removeHome) return
-      disposed = true
-      await runtime.dispose()
-      if (removeHome) {
-        rmSync(home, { recursive: true, force: true })
-        if (previousHome === undefined) delete process.env.DSH_HOME
-        else process.env.DSH_HOME = previousHome
-      }
-    }
-  }
-}
+  assert.equal(active.size, 0)
+})
 
 test('the native turn mounts only agents in the selected author structure and commits its normal publication', async () => {
   const body = 'The shorter route still publishes once.'
-  const f = fixture({ executeChild: async ({ invoke, concluded }) => {
+  const f = fixture({ finishBeforeActivationReceipt: true, executeChild: async ({ invoke, concluded }) => {
     await invoke('rp_team_publish', { body })
     assert.equal(concluded(), true)
   } })
@@ -675,6 +165,8 @@ test('explicitly authorized draft approval stages exact prose and closes the ori
     const trace = await f.runtime.api.getTrace({ conversationId: CONVERSATION_ID, runId: committed.run.runId })
     assert.equal(trace.events.filter(event => event.type === 'publication.candidate').length, 1)
     assert.equal(trace.events.filter(event => event.type === 'handoff.refs_resolved' && event.data.direction === 'publication').length, 1)
+    const released = trace.events.findIndex(event => event.type === 'publication.body_released')
+    assert.ok(released >= 0 && released < trace.events.findIndex(event => event.type === 'publication.stage_requested'), 'the body is released when the writer completes, before the turn is staged')
   } finally {
     await f.dispose()
   }
@@ -742,7 +234,150 @@ for (const { passes, direct } of [{ passes: true }, { passes: false }, { passes:
   })
 }
 
-test('world and clerk fast tools commit the ordered adjudication and only the reviewed simulation writes', async () => {
+test('world submission retries only its malformed model step and commits the reviewed chain exactly once', () => malformedWorldSubmission(false))
+test('an exhausted late world submission rolls back without reopening the reviewed chain', () => malformedWorldSubmission(true))
+
+test('member malformed retry count is an optional integer and raises the minimum preset version', () => {
+  const config = defaultTeamConfig()
+  config.agents[0].context.sources.push({ type: 'state_snapshot', namespace: 'shared', path: '/example' })
+  for (const value of [-1, 4, 1.5, '2', null]) {
+    config.agents[0].execution.malformedRetries = value
+    assert.throws(() => normalizeTeamConfig(config), /malformedRetries/u)
+  }
+  config.agents[0].execution.malformedRetries = 0
+  assert.equal(exportPreset(config).dependencies.minimumPluginVersion, '0.9.2')
+  config.agents[0].execution.malformedRetries = 3
+  assert.equal(exportPreset(config).dependencies.minimumPluginVersion, '0.9.3')
+})
+
+test('bracket repair is an optional boolean that survives normalization and raises the minimum preset version to 0.9.10', () => {
+  const config = defaultTeamConfig()
+  for (const value of [1, 'true', null]) {
+    config.agents[0].execution.bracketRepair = value
+    assert.throws(() => normalizeTeamConfig(config), /bracketRepair/u)
+  }
+  config.agents[0].execution.bracketRepair = false
+  assert.equal(Object.hasOwn(normalizeTeamConfig(config).agents[0].execution, 'bracketRepair'), false)
+  config.agents[0].execution.bracketRepair = true
+  config.agents[0].execution.malformedRetries = 2
+  assert.equal(normalizeTeamConfig(config).agents[0].execution.bracketRepair, true)
+  assert.equal(exportPreset(config).dependencies.minimumPluginVersion, '0.9.10')
+})
+
+test('bracket repair applies only to submit-only activations; other members keep the native handling', async () => {
+  const body = 'An ordinary member published.'
+  const malformed = 'Tool call "rp_team_submit_internal": Expected a closing brace\n\nReceived arguments:\n{"summary":"Observed"'
+  const f = fixture({ executeChild: async ({ agent, invoke, startStep, failRequest }) => {
+    await startStep(1)
+    assert.equal(await failRequest(1, 'MALFORMED_RESPONSE', malformed, { next: () => 'native handler' }), 'native handler')
+    if (agent.session.id === 'native-child-2') await invoke('rp_team_publish', { body })
+    else await invoke('rp_team_submit_internal', { summary: 'Observed' })
+  } })
+  try {
+    const config = defaultTeamConfig()
+    for (const member of config.agents) member.execution.bracketRepair = true
+    await f.configure(config)
+    await f.startRootTurn()
+    assert.equal((await f.runLocalDelivery()).body, body)
+    const committed = await f.commitRootTurn(body)
+    const trace = await f.runtime.api.getTrace({ conversationId: CONVERSATION_ID, runId: committed.run.runId })
+    assert.equal(trace.events.some(event => event.type.startsWith('activation.submit_repair')), false)
+  } finally {
+    await f.dispose()
+  }
+})
+
+test('any member can retry malformed responses independently of other activations', async () => {
+  const body = 'An ordinary member published.'
+  const f = fixture({ executeChild: async ({ agent, invoke, startStep, failRequest, endWithFailure }) => {
+    const next = () => 'native handler'
+    await startStep(1)
+    assert.equal(await failRequest(1, 'RATE_LIMIT', undefined, { next }), 'native handler')
+    assert.equal(await failRequest(1, undefined, undefined, { signal: AbortSignal.abort(), next }), 'native handler')
+    assert.deepEqual(await failRequest(1), { kind: 'retry' })
+    await startStep(2)
+    assert.deepEqual(await failRequest(2), { kind: 'retry' })
+    if (agent.session.id === 'native-child-1') {
+      assert.equal(await failRequest(2, undefined, undefined, { next }), undefined)
+      endWithFailure('Malformed response after the retry limit')
+      return
+    }
+    await invoke('rp_team_publish', { body })
+    assert.equal(await failRequest(2, undefined, undefined, { next }), 'native handler')
+  } })
+  try {
+    const config = defaultTeamConfig()
+    for (const member of config.agents) member.execution.malformedRetries = 2
+    await f.configure(config)
+    await f.startRootTurn()
+    assert.equal((await f.runLocalDelivery()).body, body)
+    const committed = await f.commitRootTurn(body)
+    const trace = await f.runtime.api.getTrace({ conversationId: CONVERSATION_ID, runId: committed.run.runId })
+    const retries = trace.events.filter(event => event.type === 'activation.malformed_retry')
+    const exhausted = trace.events.filter(event => event.type === 'activation.malformed_retry_exhausted')
+    assert.equal(new Set(retries.map(row => row.data.executionId)).size, 2)
+    assert.deepEqual(retries.map(row => row.data.attempt), [1, 2, 1, 2])
+    assert.deepEqual(exhausted.map(row => row.data.attempt), [3])
+  } finally {
+    await f.dispose()
+  }
+})
+
+test('member stream timing observes chunks, attempts and provider usage without recording content', async () => {
+  const body = 'An approved reply.'
+  const f = fixture({ executeChild: async ({ agent, invoke, startStep }) => {
+    await startStep(1)
+    if (agent.session.id === 'native-child-2') {
+      await invoke('rp_team_publish', { body })
+      return
+    }
+    const request = () => ({ sessionId: agent.session.id, provider: 'deepseek', model: 'example', messages: [] })
+    async function consume(chunks) {
+      const stream = await f.dispatchLlmStream(request(), async function* () {
+        for (const chunk of chunks) yield chunk
+      })
+      assert.deepEqual(await Array.fromAsync(stream), chunks)
+    }
+    await consume([{ type: 'finish', reason: { kind: 'error', failure: { message: 'private failure' } } }])
+    await consume([
+      { type: 'block-start', blockType: 'reasoning', index: 0 },
+      { type: 'reasoning-delta', text: 'private reasoning one' },
+      { type: 'reasoning-delta', text: 'private reasoning two' },
+      { type: 'text-delta', text: 'private output' },
+      { type: 'tool-call-delta', argumentsDelta: 'private arguments' },
+      { type: 'tool-call-delta', argumentsDelta: 'private argument suffix' },
+      { type: 'usage', usage: { inputTokens: 11, outputTokens: 5, cacheReadTokens: 7 } },
+      { type: 'finish', reason: { kind: 'tool-calls' } }
+    ])
+    await startStep(2)
+    await consume([{ type: 'finish', reason: { kind: 'stop' } }])
+    await invoke('rp_team_submit_internal', { summary: 'Reviewed' })
+  } })
+  try {
+    await f.configure()
+    await f.startRootTurn()
+    assert.equal((await f.runLocalDelivery()).body, body)
+    const committed = await f.commitRootTurn(body)
+    const trace = await f.runtime.api.getTrace({ conversationId: CONVERSATION_ID, runId: committed.run.runId })
+    const events = trace.events.filter(event => event.type === 'model.timing')
+    assert.deepEqual(events.map(({ data }) => [data.turn, data.step, data.attempt, data.outcome]),
+      [[1, 1, 1, 'error'], [1, 1, 2, 'tool-calls'], [1, 2, 1, 'stop']])
+    assert.equal(new Set(events.map(({ data }) => data.executionId)).size, 1)
+    assert.equal(events[0].data.firstReasoningMs, undefined)
+    const fields = events[1].data
+    assert.ok(Number.isFinite(Date.parse(fields.startedAt)))
+    assert.ok(0 <= fields.firstChunkMs && fields.firstChunkMs <= fields.firstReasoningMs)
+    assert.ok(fields.firstReasoningMs + fields.reasoningMs <= fields.firstTextMs)
+    assert.ok(fields.firstTextMs <= fields.firstToolArgsMs)
+    assert.ok(fields.firstToolArgsMs + fields.toolArgsMs <= fields.endMs)
+    assert.deepEqual([fields.inputTokens, fields.outputTokens, fields.cacheReadTokens], [11, 5, 7])
+    assert.doesNotMatch(JSON.stringify(events), /private/u)
+  } finally {
+    await f.dispose()
+  }
+})
+
+async function malformedWorldSubmission(exhausted) {
   const config = defaultTeamConfig()
   const namespace = 'shared'
   const events = '/canon/events'
@@ -767,11 +402,11 @@ test('world and clerk fast tools commit the ordered adjudication and only the re
   })
   config.agents = [
     createAgent({ id: 'narrator', outputAuthority: { user: true }, communication: {
-      requestTo: ['world'], receiveFrom: ['world'], handoffs: [terminal('ask-world', 'world', ['established', 'attempts'])]
+      requestTo: ['world'], receiveFrom: ['world'], handoffs: [terminal('ask-world', 'world', ['established', 'attempts'], { onFailure: 'return_error' })]
     } }),
     createAgent({
       id: 'world', triggers: [{ type: 'requested_by_agent', from: ['narrator'] }],
-      execution: { livedHistoryPhase: 'world', livedHistoryWorldTurn: true, memoryAppend: true },
+      execution: { livedHistoryPhase: 'world', livedHistoryWorldTurn: true, memoryAppend: true, malformedRetries: 1 },
       outputAuthority: { state: true }, communication: requestScope('narrator', ['clerk'], [worldHandoff]),
       statePermissions: permissions([events, '/canon/world', storyLog])
     }),
@@ -811,13 +446,19 @@ test('world and clerk fast tools commit the ordered adjudication and only the re
   let worldTurn
   const statePath = () => join(dirname(f.runtime.authoring.store.path), 'state.json')
   const state = () => JSON.parse(readFileSync(statePath(), 'utf8')).conversations[CONVERSATION_ID]
-  const f = fixture({ executeChild: async ({ agent, invoke, concluded }) => {
+  const f = fixture({ executeChild: async ({ agent, invoke, concluded, startStep, failRequest, endWithFailure }) => {
     const id = agent.session.id
     if (id === 'native-child-1') {
-      worldTurn = await invoke('rp_team_request', { to: 'world', handoffId: 'ask-world', data: { mode: '裁定' } })
+      const request = () => invoke('rp_team_request', { to: 'world', handoffId: 'ask-world', data: { mode: '裁定' } })
+      if (exhausted) {
+        await assert.rejects(request, { message: 'Target world failed: its model produced malformed arguments for tool rp_team_world_submit; nothing from that output was returned.' })
+        return
+      }
+      worldTurn = await request()
       outcomeId = worldTurn.data.established[0].event
       await invoke('rp_team_publish', { body })
     } else if (id === 'native-child-2') {
+      await startStep(1)
       const args = { summary: 'Set up the beat', stimuli: [{ content: stimulus, record: {
         content: stimulus, storyTime: '22:47', perceivers: [{ who: 'npc', how: '目击' }], people: ['npc']
       } }], settingsLog: { expectedVersion: 0, value: [{ from: '22:47' }] } }
@@ -827,6 +468,15 @@ test('world and clerk fast tools commit the ordered adjudication and only the re
       assert.equal(filed.data.groups[0].beats[0].does, 'Nods.')
       stimulusId = filed.stimulus[0].event
       await assert.rejects(start, { code: 'RP_TEAM_WORLD_START_INVALID' })
+      await startStep(2)
+      assert.equal(await failRequest(2, 'RATE_LIMIT'), undefined)
+      assert.deepEqual(await failRequest(2), { kind: 'retry' })
+      assert.equal(f.spawnCount, 7)
+      if (exhausted) {
+        assert.equal(await failRequest(2), undefined)
+        endWithFailure('Tool call "rp_team_world_submit": Expected valid JSON\n\nReceived arguments:\nprivate malformed arguments')
+        return
+      }
       const finish = data => invoke('rp_team_world_submit', {
         summary: 'Adjudicated', data, events: [
           { key: 'response', record: { content: body, source: '裁定', storyTime: '22:48', because: [stimulusId] } },
@@ -871,10 +521,28 @@ test('world and clerk fast tools commit the ordered adjudication and only the re
   try {
     await f.configure(config)
     await f.startRootTurn()
+    if (exhausted) {
+      await assert.rejects(() => f.runLocalDelivery())
+      assert.equal(f.spawnCount, 7)
+      assert.equal(f.stageCalls.length, 0)
+      const { run } = await f.runtime.api.getStatus({ conversationId: CONVERSATION_ID })
+      assert.equal(run.phase, 'failed')
+      const trace = await f.runtime.api.getTrace({ conversationId: CONVERSATION_ID, runId: run.runId })
+      assert.equal(trace.events.filter(event => event.type === 'activation.malformed_retry').length, 1)
+      assert.equal(trace.events.filter(event => event.type === 'activation.malformed_retry_exhausted').length, 1)
+      assert.equal(trace.events.filter(event => event.type === 'publication.committed').length, 0)
+      assert.equal(state().runs[run.runId].status, 'rolled_back')
+      return
+    }
     assert.equal((await f.runLocalDelivery()).body, body)
     assert.equal(f.stageCalls.length, 1)
     const committed = await f.commitRootTurn(body)
     assert.equal(committed.run.phase, 'complete')
+    const trace = await f.runtime.api.getTrace({ conversationId: CONVERSATION_ID, runId: committed.run.runId })
+    const retries = trace.events.filter(event => event.type === 'activation.malformed_retry')
+    assert.equal(retries.length, 1)
+    assert.equal(retries[0].data.agentId, 'world')
+    assert.equal(retries[0].data.step, 2)
     assert.equal(f.spawnCount, 7)
     assert.deepEqual(f.childRequests.find(row => row.sessionId === 'native-child-3').tools.map(tool => tool.name),
       ['rp_team_submit_internal', 'rp_team_clerk_single_group'])
@@ -892,7 +560,7 @@ test('world and clerk fast tools commit the ordered adjudication and only the re
   } finally {
     await f.dispose()
   }
-})
+}
 
 test('focused world retry reuses its staged stimulus and accepted clerk result', async () => {
   const config = defaultTeamConfig()
@@ -1007,6 +675,39 @@ test('an armed draft review can time out without taking the fallback publication
   }
 })
 
+test('withProductOpening adds the opening once and only when the product has one', () => {
+  const details = { messages: [{ id: 'opening', role: 'assistant', content: 'Rain had followed her.' }, { id: 'm1', role: 'user', content: 'Hi.' }] }
+  const native = [{ role: 'user', content: 'Hi.' }]
+  assert.deepEqual(withProductOpening(native, details), [{ role: 'assistant', content: 'Rain had followed her.' }, ...native])
+  const alreadyNative = [{ role: 'assistant', content: 'Rain had followed her.' }, ...native]
+  assert.equal(withProductOpening(alreadyNative, details), alreadyNative, 'an opening the native history already starts with is not repeated')
+  assert.equal(withProductOpening(native, { messages: [{ id: 'm1', role: 'user', content: 'Hi.' }] }), native, 'no opening message, no change')
+  assert.equal(withProductOpening(native, {}), native, 'a page without messages changes nothing')
+  assert.equal(withProductOpening(native, { messages: [{ id: 'opening', role: 'assistant', content: [{ type: 'text', text: ' ' }] }] }), native)
+})
+
+for (const [label, opening, expected] of [
+  ['a product opening leads the member history', 'Rain had followed her to the door.', ['Rain had followed her to the door.', 'Earlier scene.', 'A quiet arrival.']],
+  ['an empty opening adds nothing', '   ', ['Earlier scene.', 'A quiet arrival.']]
+]) {
+  test(`recent_history: ${label}`, async () => {
+    const f = fixture({ opening })
+    try {
+      const config = defaultTeamConfig()
+      config.agents[0].context.sources.push({ type: 'recent_history' })
+      await f.configure(config)
+      await f.startRootTurn()
+      const route = await f.prepareRootRequest()
+      await f.runLocalDelivery({ route, messages: [{ role: 'user', id: INPUT_ID, content: 'Actual current input.' }] })
+      const history = f.childContextReads[1].value
+      assert.deepEqual(history.map(item => item.content), expected)
+      if (expected.length === 3) assert.equal(history[0].role, 'assistant')
+    } finally {
+      await f.dispose()
+    }
+  })
+}
+
 test('native Agent hooks run two scoped members, keep product tools denied, and stage one local delivery for the Host receipt', async () => {
   const f = fixture()
   try {
@@ -1051,6 +752,9 @@ test('native Agent hooks run two scoped members, keep product tools denied, and 
       'autoCompactTokenLimit is converted to the actual native compaction-basic threshold')
     assert.deepEqual(f.presetSelections, [{ sessionId: 'native-child-1', agentPreset: derivedPreset.id }],
       'the first child selects its derived preset through the public AgentPresetRegistry before its first request')
+    assert.deepEqual(f.childRequests[0].sections, ['host:other'], 'a member request drops the host sections written for a coding assistant')
+    assert.deepEqual(f.childRequests[0].contexts, ['working-directory:cwd'],
+      'a member request drops the sandbox, approval, delegation and harness runtime context and keeps the rest')
     assert.equal(f.childRequests[0].agentPreset, derivedPreset.id,
       'the child request uses the selected composition')
     assert.equal(f.childRequests[1].agentPreset, 'member-preset',
@@ -1495,6 +1199,38 @@ test('cancelling a finished run does not interrupt whatever the root Session is 
     assert.equal(status.phase, 'complete')
     assert.equal(rootCancels, 0)
   } finally {
+    await f.dispose()
+  }
+})
+
+test('cancelling a running team interrupts and releases only its reserved native child', async () => {
+  const childStarted = Promise.withResolvers()
+  const childReleased = Promise.withResolvers()
+  const interrupted = []
+  const released = []
+  const f = fixture({
+    async executeChild({ agent }) {
+      childStarted.resolve(agent.session.id)
+      await childReleased.promise
+    },
+    interruptChild(childId, authority) { interrupted.push({ childId, authority }) },
+    disposeChild(childId) { released.push(childId); childReleased.resolve() }
+  })
+  try {
+    await f.configure()
+    await f.startRootTurn()
+    const delivery = f.runLocalDelivery()
+    const deliveryFailed = assert.rejects(delivery, /Cancel/i)
+    const childId = await childStarted.promise
+    const { run } = await f.runtime.api.getStatus({ conversationId: CONVERSATION_ID })
+    const status = await f.runtime.api.cancel({ conversationId: CONVERSATION_ID, runId: run.runId })
+    await deliveryFailed
+    assert.equal(status.phase, 'cancelled')
+    assert.deepEqual(interrupted, [{ childId, authority: { kind: 'ancestor', agent: f.rootAgent } }])
+    assert.deepEqual(released, [childId])
+    assert.equal(f.stageCalls.length, 0)
+  } finally {
+    childReleased.resolve()
     await f.dispose()
   }
 })

@@ -1,12 +1,18 @@
-import { formatValueIssues, normalizeValueSchema, validateValueSchema } from './value-schema.mjs'
+import { allowsSummarylessSubmit, legacyExecutionKeys, legacyHandoffFlags, legacyHandoffKeys, legacyMinimumPluginPatch, legacyProvenanceOperation,
+  normalizeTeamExtensions, normalizeLegacyFlags, normalizeLegacyPhase, normalizeLegacyReview, extensionMinimumVersion, portableExtensions,
+  usesExtensionDeclaration, usesLegacyReviewTransport } from './extensions/lived-history.mjs'
+import { compileSubmitParameters, declaresSubmitBatchField, formatValueIssues, isJsonValue, normalizeValueSchema, submitParameterSchema, usesExtendedValueSchema,
+  validateValueSchema, valueSchemaAtPath } from './value-schema.mjs'
 import { normalizeAuthorParameters, usesParameterInsertions, usesParameterStructure } from './author-parameters.mjs'
 import { normalizeMemoryConfig } from './memory.mjs'
+import { hasHandoffPromptSections } from './handoff-prompt.mjs'
 export { normalizeValueSchema, validateValueSchema } from './value-schema.mjs'
+export { portableExtensions, usesExtensionDeclaration }
 
 const PARAMETER_NAMES = new Set(['temperature', 'topP', 'maxTokens', 'reasoningEffort'])
 const CONTEXT_TYPES = new Set([
   'current_input', 'recent_history', 'full_history', 'character_card', 'worldbook',
-  'long_memory', 'scene_state', 'agent_messages', 'drafts', 'hidden_state'
+  'long_memory', 'scene_state', 'agent_messages', 'drafts', 'hidden_state', 'scoped_records', 'state_snapshot'
 ])
 const ACCESS = new Set(['none', 'read', 'write', 'readwrite'])
 const VALUE_TYPES = new Set(['any', 'string', 'number', 'boolean', 'object', 'array', 'null'])
@@ -229,7 +235,7 @@ export function normalizeTeamConfig(value) {
   if (!isRecord(value) || value.schemaVersion !== 2) {
     throw teamError('RP_TEAM_INVALID_CONFIG', 'Team config must use schemaVersion 2')
   }
-  rejectUnknown(value, ['schemaVersion', 'id', 'name', 'version', 'metadata', 'agents', 'state', 'execution', 'output', 'authorParameters', 'memory'], 'Team config')
+  rejectUnknown(value, ['schemaVersion', 'id', 'name', 'version', 'metadata', 'agents', 'state', 'execution', 'output', 'authorParameters', 'memory', 'knowledge', 'presentation', 'extensions'], 'Team config')
   if (!Array.isArray(value.agents) || value.agents.length === 0) {
     throw teamError('RP_TEAM_INVALID_CONFIG', 'Team config requires at least one agent')
   }
@@ -251,7 +257,11 @@ export function normalizeTeamConfig(value) {
 
   const execution = normalizeLimits(value.execution ?? {})
   const output = normalizeOutput(value.output, agents)
-  return {
+  const memory = value.memory === undefined ? undefined : normalizeMemoryConfig(value.memory, agents, state.definitions)
+  const knowledge = value.knowledge === undefined ? undefined : normalizeKnowledge(value.knowledge, memory, state.definitions)
+  const presentation = value.presentation === undefined ? undefined : normalizePresentation(value.presentation, memory, state.definitions)
+  validateKnowledgeSources(agents, knowledge)
+  const config = {
     schemaVersion: 2,
     id: identifier(value.id, 'team id'),
     name: text(value.name, 'team name'),
@@ -262,11 +272,31 @@ export function normalizeTeamConfig(value) {
     execution,
     output,
     ...(value.authorParameters === undefined ? {} : { authorParameters: normalizeAuthorParameters(value.authorParameters, agents, state.definitions, output.agentId) }),
-    ...(value.memory === undefined ? {} : { memory: normalizeMemoryConfig(value.memory, agents, state.definitions) })
+    ...(memory === undefined ? {} : { memory }),
+    ...(knowledge === undefined ? {} : { knowledge }),
+    ...(presentation === undefined ? {} : { presentation }),
+    ...(value.extensions === undefined ? {} : { extensions: value.extensions })
   }
+  const invalid = message => teamError('RP_TEAM_INVALID_CONFIG', message)
+  const normalized = normalizeTeamExtensions(config, invalid)
+  const byId = new Map(normalized.agents.map(agent => [agent.id, agent]))
+  for (const [index, agent] of normalized.agents.entries()) {
+    const { provenance, submitSchema } = agent.execution
+    if (provenance) {
+      validateProvenanceBinding(provenance, submitSchema, `agents[${index}].execution.provenance`, legacyProvenanceOperation(agent))
+    }
+    for (const handoff of agent.communication.handoffs ?? []) {
+      if (handoff.submitSchema && !allowsSummarylessSubmit(handoff, byId.get(handoff.to))) {
+        validateSubmitSummary(handoff.submitSchema, `Handoff ${handoff.id}.submitSchema`)
+      }
+    }
+    validateVerdictGroups(agent, byId)
+    validateRedoLinks(agent)
+  }
+  return normalized
 }
 
-function normalizeAgent(value) {
+function normalizeAgent(value, index) {
   if (!isRecord(value)) throw teamError('RP_TEAM_INVALID_CONFIG', 'Each agent must be an object')
   rejectUnknown(value, [
     'id', 'name', 'description', 'systemPrompt', 'modelRef', 'parameters', 'presetId', 'capabilities', 'compaction',
@@ -292,11 +322,11 @@ function normalizeAgent(value) {
     capabilities: normalizeCapabilities(candidate.capabilities),
     compaction: normalizeCompaction(candidate.compaction),
     triggers: normalizeTriggers(candidate.triggers),
-    context: normalizeContext(candidate.context),
-    communication: normalizeCommunication(candidate.communication),
+    context: normalizeContext(candidate.context, `agents[${index}].context`),
+    communication: normalizeCommunication(candidate.communication, `agents[${index}].communication`),
     statePermissions: normalizeStatePermissions(candidate.statePermissions),
     outputAuthority: normalizeAuthority(candidate.outputAuthority),
-    execution: normalizeAgentExecution(candidate.execution)
+    execution: normalizeAgentExecution(candidate.execution, `agents[${index}].execution`)
   }
 }
 
@@ -425,12 +455,18 @@ function normalizeCondition(value) {
   throw teamError('RP_TEAM_INVALID_CONFIG', `Unsupported condition operation: ${String(value.op)}`)
 }
 
-function normalizeContext(value = {}) {
+function normalizeContext(value = {}, field) {
   if (!isRecord(value)) throw teamError('RP_TEAM_INVALID_CONFIG', 'context must be an object')
   rejectUnknown(value, ['sources'], 'Context')
   if (!Array.isArray(value.sources)) throw teamError('RP_TEAM_INVALID_CONFIG', 'context.sources must be an array')
-  const sources = value.sources.map(source => {
+  const sources = value.sources.map((source, index) => {
     if (!isRecord(source) || !CONTEXT_TYPES.has(source.type)) throw teamError('RP_TEAM_INVALID_CONFIG', `Unsupported context source: ${String(source?.type)}`)
+    if (source.type === 'scoped_records') return normalizeKnowledgeSource(source, `${field}.sources[${index}]`)
+    if (source.type === 'state_snapshot') {
+      rejectUnknown(source, ['type', 'namespace', 'path'], 'State snapshot source')
+      return { type: source.type, namespace: normalizeNamespace(source.namespace),
+        path: concretePointer(source.path, `${field}.sources[${index}].path`, { field: true }) }
+    }
     rejectUnknown(source, ['type', 'selector', 'limit', 'agentIds'], 'Context source')
     const result = { type: source.type }
     if (source.selector !== undefined) result.selector = jsonPointer(source.selector)
@@ -445,7 +481,172 @@ function normalizeContext(value = {}) {
   return { sources }
 }
 
-function normalizeCommunication(value = {}) {
+function normalizePresentation(value, memory, definitions) {
+  const invalid = message => teamError('RP_TEAM_INVALID_CONFIG', message)
+  if (!isRecord(value)) throw invalid('presentation must be an object')
+  rejectUnknown(value, ['collection', 'statusField', 'candidates', 'values', 'excludeSources', 'proof', 'downgradeIssueKinds'], 'presentation')
+  const collection = identifier(value.collection, 'presentation.collection')
+  const binding = memory?.collections.find(item => item.id === collection)
+  if (!binding) throw invalid('presentation.collection must name a configured memory collection')
+  const statusField = concretePointer(value.statusField, 'presentation.statusField', { field: true })
+  const statusParts = pointerParts(statusField)
+  if (['id', 'content', 'active', 'createdAt', 'updatedAt'].includes(statusParts[0])) {
+    throw invalid('presentation.statusField must preserve memory record identity, content, and metadata')
+  }
+  const definition = definitions.find(item => item.namespace === binding.namespace && item.path === binding.path)
+  const statusSchema = valueSchemaAtPath(definition.valueSchema?.items, statusParts)
+  if (!statusSchema) throw invalid('presentation.statusField must name a declared record field')
+
+  if (!isRecord(value.candidates)) throw invalid('presentation.candidates must be an object')
+  rejectUnknown(value.candidates, ['statusIn'], 'presentation.candidates')
+  const statusIn = uniqueStrings(value.candidates.statusIn, 'presentation.candidates.statusIn')
+  if (!statusIn.length) throw invalid('presentation.candidates.statusIn must be nonempty')
+  if (statusIn.some(status => validateValueSchema(status, statusSchema).length)) {
+    throw invalid('presentation.candidates.statusIn must contain values allowed by presentation.statusField')
+  }
+
+  if (!isRecord(value.values)) throw invalid('presentation.values must be an object')
+  const names = ['full', 'partial', 'none', 'keepPending']
+  rejectUnknown(value.values, names, 'presentation.values')
+  const values = Object.fromEntries(names.map(name => {
+    const field = `presentation.values.${name}`
+    const status = text(value.values[name], field)
+    if (validateValueSchema(status, statusSchema).length) throw invalid(`${field} must be allowed by presentation.statusField`)
+    return [name, status]
+  }))
+  if (new Set(Object.values(values)).size !== names.length) throw invalid('presentation.values must use four distinct statuses')
+
+  let excludeSources
+  if (value.excludeSources !== undefined) {
+    if (!isRecord(value.excludeSources)) throw invalid('presentation.excludeSources must be an object')
+    rejectUnknown(value.excludeSources, ['field', 'values'], 'presentation.excludeSources')
+    excludeSources = { field: concretePointer(value.excludeSources.field, 'presentation.excludeSources.field', { field: true }),
+      values: uniqueStrings(value.excludeSources.values, 'presentation.excludeSources.values') }
+    if (!excludeSources.values.length) throw invalid('presentation.excludeSources.values must be nonempty')
+  }
+  const proof = value.proof
+  if (proof !== 'writer' && proof !== 'review') throw invalid('presentation.proof must be writer or review')
+  const downgradeIssueKinds = value.downgradeIssueKinds === undefined ? [] :
+    uniqueStrings(value.downgradeIssueKinds, 'presentation.downgradeIssueKinds')
+  return { collection, statusField, candidates: { statusIn }, values, ...(excludeSources && { excludeSources }), proof, downgradeIssueKinds }
+}
+
+function normalizeKnowledge(value, memory, definitions) {
+  if (!isRecord(value)) throw teamError('RP_TEAM_INVALID_CONFIG', 'knowledge must be an object')
+  rejectUnknown(value, ['scopes'], 'knowledge')
+  if (!Array.isArray(value.scopes)) throw teamError('RP_TEAM_INVALID_CONFIG', 'knowledge.scopes must be an array')
+  const collections = new Map((memory?.collections ?? []).map(collection => [collection.id, collection]))
+  const ids = new Set()
+  return { scopes: value.scopes.map((scope, index) => {
+    const field = `knowledge.scopes[${index}]`
+    if (!isRecord(scope)) throw teamError('RP_TEAM_INVALID_CONFIG', `${field} must be an object`)
+    rejectUnknown(scope, ['id', 'collection', 'knowers', 'knowingModes', 'conditionalModes', 'sameView', 'activeWhen', 'subjectMaps'], field)
+    const id = identifier(scope.id, `${field}.id`)
+    if (ids.has(id)) throw teamError('RP_TEAM_INVALID_CONFIG', `${field}.id duplicates scope ${id}`)
+    ids.add(id)
+    const collection = collections.get(identifier(scope.collection, `${field}.collection`))
+    if (!collection) throw teamError('RP_TEAM_INVALID_CONFIG', `${field}.collection must name a configured memory collection`)
+    if (!Array.isArray(scope.knowers) || !scope.knowers.length) {
+      throw teamError('RP_TEAM_INVALID_CONFIG', `${field}.knowers must be a nonempty list`)
+    }
+    const knowers = scope.knowers.map((rule, position) => normalizeKnower(rule, `${field}.knowers[${position}]`))
+    const knowingModes = scope.knowingModes === undefined ? [] : uniqueStrings(scope.knowingModes, `${field}.knowingModes`)
+    const modes = new Set(knowingModes)
+    const conditionalModes = optionalConfigList(scope.conditionalModes, `${field}.conditionalModes`).map((rule, position) => {
+      const label = `${field}.conditionalModes[${position}]`
+      if (!isRecord(rule)) throw teamError('RP_TEAM_INVALID_CONFIG', `${label} must be an object`)
+      rejectUnknown(rule, ['mode', 'requires'], label)
+      const mode = text(rule.mode, `${label}.mode`)
+      if (modes.has(mode)) throw teamError('RP_TEAM_INVALID_CONFIG', `${label}.mode repeats knowing mode ${mode}`)
+      if (rule.requires !== 'view') throw teamError('RP_TEAM_INVALID_CONFIG', `${label}.requires must be view`)
+      modes.add(mode)
+      return { mode, requires: 'view' }
+    })
+    if (scope.sameView !== undefined && typeof scope.sameView !== 'boolean') {
+      throw teamError('RP_TEAM_INVALID_CONFIG', `${field}.sameView must be a boolean`)
+    }
+    const activeWhen = scope.activeWhen === undefined ? {} : scope.activeWhen
+    if (!isRecord(activeWhen)) throw teamError('RP_TEAM_INVALID_CONFIG', `${field}.activeWhen must map paths to JSON values`)
+    for (const [path, expected] of Object.entries(activeWhen)) {
+      locatedPointer(path, `${field}.activeWhen[${JSON.stringify(path)}]`, { field: true })
+      if (!isJsonValue(expected)) throw teamError('RP_TEAM_INVALID_CONFIG', `${field}.activeWhen[${JSON.stringify(path)}] must be JSON`)
+    }
+    const paths = new Set()
+    const subjectMaps = optionalConfigList(scope.subjectMaps, `${field}.subjectMaps`).map((map, position) => {
+      const label = `${field}.subjectMaps[${position}]`
+      if (!isRecord(map)) throw teamError('RP_TEAM_INVALID_CONFIG', `${label} must be an object`)
+      rejectUnknown(map, ['path', 'privateField', 'doneField'], label)
+      const path = locatedPointer(map.path, `${label}.path`, { field: true })
+      if (paths.has(path) || !definitions.some(definition => definition.namespace === collection.namespace &&
+        definition.path === path && definition.type === 'object')) {
+        throw teamError('RP_TEAM_INVALID_CONFIG', `${label}.path must name a distinct object state definition in ${collection.namespace}`)
+      }
+      paths.add(path)
+      return { path, ...Object.fromEntries(['privateField', 'doneField'].filter(key => map[key] !== undefined)
+        .map(key => [key, locatedPointer(map[key], `${label}.${key}`, { field: true })])) }
+    })
+    return { id, collection: collection.id, knowers, knowingModes, conditionalModes, sameView: scope.sameView ?? false,
+      activeWhen: cloneJson(activeWhen, `${field}.activeWhen`), subjectMaps }
+  }) }
+}
+
+function normalizeKnower(rule, label) {
+  if (!isRecord(rule)) throw teamError('RP_TEAM_INVALID_CONFIG', `${label} must be an object`)
+  rejectUnknown(rule, ['list', 'who', 'mode', 'view'], label)
+  const list = locatedPointer(rule.list, `${label}.list`, { field: true })
+  const keys = ['who', 'mode', 'view']
+  if (keys.every(key => rule[key] === undefined)) return { list }
+  return { list, ...Object.fromEntries(keys.map(key => [key, locatedPointer(rule[key], `${label}.${key}`, { field: true })])) }
+}
+
+function normalizeKnowledgeSource(source, label) {
+  rejectUnknown(source, ['type', 'scope', 'subjects'], label)
+  const scope = identifier(source.scope, `${label}.scope`)
+  const { subjects } = source
+  const field = `${label}.subjects`
+  if (!isRecord(subjects) || Object.keys(subjects).length !== 1) {
+    throw teamError('RP_TEAM_INVALID_CONFIG', `${field} must use exactly one of fixed, fromRequest or character`)
+  }
+  rejectUnknown(subjects, ['fixed', 'fromRequest', 'character'], field)
+  if (Object.hasOwn(subjects, 'fixed')) {
+    const fixed = uniqueStrings(subjects.fixed, `${field}.fixed`)
+    if (!fixed.length) throw teamError('RP_TEAM_INVALID_CONFIG', `${field}.fixed must be nonempty`)
+    return { type: source.type, scope, subjects: { fixed } }
+  }
+  if (Object.hasOwn(subjects, 'fromRequest')) {
+    return { type: source.type, scope, subjects: { fromRequest: locatedPointer(subjects.fromRequest, `${field}.fromRequest`) } }
+  }
+  if (subjects.character !== true) throw teamError('RP_TEAM_INVALID_CONFIG', `${field}.character must be true`)
+  return { type: source.type, scope, subjects: { character: true } }
+}
+
+function validateKnowledgeSources(agents, knowledge) {
+  const scopes = new Set(knowledge?.scopes.map(scope => scope.id))
+  for (const [index, agent] of agents.entries()) {
+    for (const [position, source] of agent.context.sources.entries()) {
+      if (source.type === 'scoped_records' && !scopes.has(source.scope)) {
+        throw teamError('RP_TEAM_INVALID_CONFIG', `agents[${index}].context.sources[${position}].scope names unknown knowledge scope ${source.scope}`)
+      }
+    }
+  }
+}
+
+function locatedPointer(value, label, { field = false } = {}) {
+  try {
+    if (field && value === '') throw new Error('empty field pointer')
+    return jsonPointer(value)
+  } catch {
+    throw teamError('RP_TEAM_INVALID_CONFIG', `${label} must be a ${field ? 'nonempty ' : ''}JSON Pointer`)
+  }
+}
+
+function optionalConfigList(value, label) {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) throw teamError('RP_TEAM_INVALID_CONFIG', `${label} must be an array`)
+  return value
+}
+
+function normalizeCommunication(value = {}, field) {
   if (!isRecord(value)) throw teamError('RP_TEAM_INVALID_CONFIG', 'communication must be an object')
   rejectUnknown(value, ['sendTo', 'receiveFrom', 'requestTo', 'requestFrom', 'handoffs'], 'Communication')
   return {
@@ -453,18 +654,18 @@ function normalizeCommunication(value = {}) {
     receiveFrom: normalizeAllowlist(value.receiveFrom ?? [], 'communication.receiveFrom'),
     requestTo: normalizeAllowlist(value.requestTo ?? [], 'communication.requestTo'),
     requestFrom: normalizeAllowlist(value.requestFrom ?? [], 'communication.requestFrom'),
-    ...(value.handoffs === undefined ? {} : { handoffs: normalizeHandoffs(value.handoffs) })
+    ...(value.handoffs === undefined ? {} : { handoffs: normalizeHandoffs(value.handoffs, `${field}.handoffs`) })
   }
 }
 
-const FAST_HANDOFF_OPTIONS = ['simulation', 'materialPack', 'autoPublish']
+const TERMINAL_AWAIT_FLAGS = [...legacyHandoffFlags, 'autoPublish']
 
-function normalizeHandoffs(value) {
+function normalizeHandoffs(value, field) {
   if (!Array.isArray(value)) throw teamError('RP_TEAM_INVALID_CONFIG', 'communication.handoffs must be a list')
   const ids = new Set()
-  return value.map(item => {
+  return value.map((item, index) => {
     if (!isRecord(item)) throw teamError('RP_TEAM_INVALID_CONFIG', 'Each handoff must be an object')
-    rejectUnknown(item, ['id', 'to', 'mode', 'requestSchema', 'responseSchema', 'requestSelectors', 'responseSelectors', 'timeoutMs', 'onFailure', 'references', 'terminal', 'parallel', 'compactReview', 'scopedReview', ...FAST_HANDOFF_OPTIONS], 'Handoff')
+    rejectUnknown(item, ['id', 'to', 'mode', 'requestSchema', 'responseSchema', 'requestSelectors', 'responseSelectors', 'timeoutMs', 'onFailure', 'references', 'terminal', 'parallel', 'autoPublish', 'extensionRole', 'extensionMode', 'submitTool', 'submitSchema', 'verdict', 'group', 'redo', 'citations', 'provenance', ...legacyHandoffKeys], 'Handoff')
     const id = identifier(item.id, 'handoff id')
     if (ids.has(id)) throw teamError('RP_TEAM_INVALID_CONFIG', `Duplicate handoff id: ${id}`)
     ids.add(id)
@@ -482,23 +683,33 @@ function normalizeHandoffs(value) {
     const result = { id, to: identifier(item.to, 'handoff target'), mode: item.mode, timeoutMs, onFailure, ...(item.references ? { references: true } : {}) }
     if (item.terminal) result.terminal = true
     if (item.parallel) result.parallel = true
-    for (const option of FAST_HANDOFF_OPTIONS) {
+    if (item.verdict !== undefined) {
+      if (item.mode === 'notify') throw teamError('RP_TEAM_INVALID_CONFIG', `Handoff ${id}.verdict requires await or resume`)
+      result.verdict = normalizeVerdict(item.verdict, id)
+    }
+    if (item.group !== undefined) {
+      const field = `Handoff ${id}.group`
+      if (typeof item.group !== 'string' || !item.group.trim()) throw teamError('RP_TEAM_INVALID_CONFIG', `${field} must be a nonempty string`)
+      if (!result.verdict) throw teamError('RP_TEAM_INVALID_CONFIG', `${field} requires verdict`)
+      if (item.mode !== 'await' || item.parallel === false) throw teamError('RP_TEAM_INVALID_CONFIG', `${field} requires parallel await`)
+      result.group = item.group.trim()
+      result.parallel = true
+    }
+    if (item.redo !== undefined) {
+      const field = `Handoff ${id}.redo`
+      if (item.mode !== 'await') throw teamError('RP_TEAM_INVALID_CONFIG', `${field} requires an await handoff`)
+      result.redo = normalizeRedo(item.redo, field)
+    }
+    for (const option of TERMINAL_AWAIT_FLAGS) {
       if (item[option] !== undefined && typeof item[option] !== 'boolean') throw teamError('RP_TEAM_INVALID_CONFIG', `Handoff ${option} must be true or false`)
       if (item[option]) {
         if (item.mode !== 'await' || !item.terminal || !item.references) throw teamError('RP_TEAM_INVALID_CONFIG', `Handoff ${option} requires terminal await and references`)
         result[option] = true
       }
     }
-    if (item.compactReview !== undefined) {
-      if (!['simulation', 'draft'].includes(item.compactReview) || item.mode !== 'await' || !item.terminal || !item.references) {
-        throw teamError('RP_TEAM_INVALID_CONFIG', 'Handoff compactReview requires simulation or draft, terminal await and references')
-      }
-      result.compactReview = item.compactReview
-    }
-    if (item.scopedReview !== undefined && (typeof item.scopedReview !== 'boolean' || (item.scopedReview && !result.compactReview))) {
-      throw teamError('RP_TEAM_INVALID_CONFIG', 'Handoff scopedReview requires compactReview')
-    }
-    if (item.scopedReview) result.scopedReview = true
+    normalizeLegacyReview(item, result, message => teamError('RP_TEAM_INVALID_CONFIG', message))
+    if (item.extensionRole !== undefined) result.extensionRole = item.extensionRole
+    if (item.extensionMode !== undefined) result.extensionMode = item.extensionMode
     for (const direction of ['request', 'response']) {
       if (item[`${direction}Schema`] !== undefined) result[`${direction}Schema`] = normalizeValueSchema(item[`${direction}Schema`], `handoff ${direction} requirements`)
       const selectors = item[`${direction}Selectors`]
@@ -507,8 +718,227 @@ function normalizeHandoffs(value) {
         result[`${direction}Selectors`] = [...new Set(selectors.map(jsonPointer))]
       }
     }
+    const submitLabel = `Handoff ${id}.submitSchema`
+    let submissionParameters
+    if (item.submitTool !== undefined && typeof item.submitTool !== 'boolean') {
+      throw teamError('RP_TEAM_INVALID_CONFIG', `Handoff ${id}.submitTool must be a boolean`)
+    }
+    if (item.submitTool) {
+      if (!result.responseSchema) throw teamError('RP_TEAM_INVALID_CONFIG', `Handoff ${id}.submitTool requires responseSchema`)
+      result.submitTool = true
+      if (item.submitSchema !== undefined) {
+        result.submitSchema = normalizeValueSchema(item.submitSchema, submitLabel)
+        validateSubmitBatchSchema(result.submitSchema, submitLabel)
+        if (item.mode === 'notify' && usesSubmitBatch(result.submitSchema)) {
+          throw teamError('RP_TEAM_INVALID_CONFIG', `${submitLabel} batch fields require await or resume`)
+        }
+      }
+      submissionParameters = compileSubmitParameters(submitParameterSchema(result), submitLabel)
+    } else if (item.submitSchema !== undefined) {
+      throw teamError('RP_TEAM_INVALID_CONFIG', `${submitLabel} requires submitTool: true`)
+    }
+    if (item.citations !== undefined) {
+      const location = `${field}[${index}].citations`
+      if (item.mode !== 'await' || !result.responseSchema) {
+        throw teamError('RP_TEAM_INVALID_CONFIG', `${location} requires an await handoff with responseSchema`)
+      }
+      result.citations = normalizeCitations(item.citations, location, submissionParameters)
+    }
+    if (item.provenance !== undefined) {
+      const location = `${field}[${index}].provenance`
+      result.provenance = normalizeProvenance(item.provenance, location)
+      validateProvenanceBinding(result.provenance, result.submitSchema, location)
+    }
     return result
   })
+}
+
+function normalizeCitations(value, field, submissionParameters) {
+  const invalid = message => teamError('RP_TEAM_INVALID_CONFIG', message)
+  if (!isRecord(value)) throw invalid(`${field} must be an object`)
+  rejectUnknown(value, ['field', 'actor', 'catalog', 'choices', 'forbidActor', 'rules'], field)
+  const reference = locatedPointer(value.field, `${field}.field`, { field: true })
+  const actor = locatedPointer(value.actor, `${field}.actor`, { field: true })
+  if (reference === actor) throw invalid(`${field}.field must differ from actor`)
+  const referenceParts = pointerParts(reference)
+  const actorCoordinates = wildcardCoordinates(pointerParts(actor))
+  if (!actorCoordinates.every((part, index) => referenceParts[index] === part)) {
+    throw invalid(`${field}.field wildcards must include the same actor coordinates as actor`)
+  }
+  const catalog = normalizeCitationCatalog(value.catalog, `${field}.catalog`)
+  if (value.choices !== undefined && typeof value.choices !== 'boolean') throw invalid(`${field}.choices must be a boolean`)
+  if (value.choices) {
+    if (!submissionParameters) throw invalid(`${field}.choices requires submitTool`)
+    const parameter = referenceParts.reduce((node, part) => part === '*' ? node?.items : node?.properties?.[part], submissionParameters.data)
+    if (parameter?.type !== 'string' || parameter.enum) {
+      throw invalid(`${field}.field must name a native string argument without a static enum for citation choices`)
+    }
+  }
+  let forbidActor
+  if (value.forbidActor !== undefined) {
+    const label = `${field}.forbidActor`
+    if (!isRecord(value.forbidActor)) throw invalid(`${label} must be an object`)
+    rejectUnknown(value.forbidActor, ['field', 'issueKind'], label)
+    forbidActor = { field: concretePointer(value.forbidActor.field, `${label}.field`),
+      issueKind: text(value.forbidActor.issueKind, `${label}.issueKind`) }
+  }
+  const rules = optionalConfigList(value.rules, `${field}.rules`).map((rule, index) => {
+    const label = `${field}.rules[${index}]`
+    if (!isRecord(rule)) throw invalid(`${label} must be a minDistinctTimes rule object`)
+    rejectUnknown(rule, ['when', 'count', 'historicalOnly', 'excludeShared', 'issueKind', 'note'], label)
+    const when = locatedPointer(rule.when, `${label}.when`, { field: true })
+    const coordinates = wildcardCoordinates(pointerParts(when))
+    if (coordinates.length !== actorCoordinates.length || coordinates.some((part, position) => part !== actorCoordinates[position])) {
+      throw invalid(`${label}.when wildcards must match the actor coordinates`)
+    }
+    if (!Number.isSafeInteger(rule.count) || rule.count < 1) throw invalid(`${label}.count must be a positive safe integer`)
+    for (const key of ['historicalOnly', 'excludeShared']) {
+      if (rule[key] !== undefined && typeof rule[key] !== 'boolean') throw invalid(`${label}.${key} must be a boolean`)
+    }
+    return { when, count: rule.count, historicalOnly: rule.historicalOnly ?? false, excludeShared: rule.excludeShared ?? false,
+      issueKind: text(rule.issueKind, `${label}.issueKind`), note: text(rule.note, `${label}.note`) }
+  })
+  return { field: reference, actor, catalog, choices: value.choices ?? false, ...(forbidActor ? { forbidActor } : {}), rules }
+}
+
+function normalizeCitationCatalog(catalog, field) {
+  const invalid = message => teamError('RP_TEAM_INVALID_CONFIG', message)
+  if (!isRecord(catalog)) throw invalid(`${field} must be an object`)
+  rejectUnknown(catalog, ['perActor', 'entries', 'fixed', 'shared'], field)
+  const perActor = locatedPointer(catalog.perActor, `${field}.perActor`, { field: true })
+  const parts = pointerParts(perActor)
+  if (parts.filter(part => part === '{actor}').length !== 1 || parts.some(part => part === '*' ||
+    (part.includes('{') && part !== '{actor}'))) {
+    throw invalid(`${field}.perActor must contain one complete {actor} segment and no other templates or wildcards`)
+  }
+  if (!Array.isArray(catalog.entries)) throw invalid(`${field}.entries must be an array`)
+  const entries = catalog.entries.map((entry, index) => normalizeCitationEntry(entry, `${field}.entries[${index}]`, true))
+  const shared = optionalConfigList(catalog.shared, `${field}.shared`)
+    .map((entry, index) => normalizeCitationEntry(entry, `${field}.shared[${index}]`, false))
+  const fixed = catalog.fixed === undefined ? [] : uniqueStrings(catalog.fixed, `${field}.fixed`)
+  return { perActor, entries, fixed, shared }
+}
+
+function normalizeCitationEntry(entry, field, perActor) {
+  const invalid = message => teamError('RP_TEAM_INVALID_CONFIG', message)
+  if (!isRecord(entry)) throw invalid(`${field} must be an object`)
+  rejectUnknown(entry, perActor ? ['from', 'id', 'time', 'historical'] : ['from', 'id', 'time'], field)
+  if (entry.historical !== undefined && typeof entry.historical !== 'boolean') throw invalid(`${field}.historical must be a boolean`)
+  const from = concretePointer(entry.from, `${field}.from`)
+  const id = concretePointer(entry.id, `${field}.id`)
+  const time = entry.time === undefined ? undefined : concretePointer(entry.time, `${field}.time`)
+  return { from, id, ...(time === undefined ? {} : { time }), ...(perActor ? { historical: entry.historical ?? false } : {}) }
+}
+
+function concretePointer(value, label, options) {
+  const path = locatedPointer(value, label, options)
+  if (pointerParts(path).some(part => part === '*' || part === '{actor}')) {
+    throw teamError('RP_TEAM_INVALID_CONFIG', `${label} must be a concrete JSON Pointer`)
+  }
+  return path
+}
+
+function pointerParts(path) {
+  return path === '' ? [] : path.slice(1).split('/').map(part => part.replace(/~1/gu, '/').replace(/~0/gu, '~'))
+}
+
+function wildcardCoordinates(parts) {
+  return parts.slice(0, parts.lastIndexOf('*') + 1)
+}
+
+function normalizeVerdict(verdict, id) {
+  const field = `Handoff ${id}.verdict`
+  if (!isRecord(verdict)) throw teamError('RP_TEAM_INVALID_CONFIG', `${field} must be an object`)
+  rejectUnknown(verdict, ['quoteFrom'], field)
+  if (verdict.quoteFrom === undefined) return {}
+  try {
+    return { quoteFrom: jsonPointer(verdict.quoteFrom) }
+  } catch {
+    throw teamError('RP_TEAM_INVALID_CONFIG', `${field}.quoteFrom must be a JSON Pointer into raw request data`)
+  }
+}
+
+function normalizeRedo(value, field) {
+  const invalid = message => teamError('RP_TEAM_INVALID_CONFIG', message)
+  if (!isRecord(value)) throw invalid(`${field} must be an object`)
+  rejectUnknown(value, ['retryFailed', 'review', 'reviewRequest', 'maxRedo', 'issuesField'], field)
+  const retryFailed = value.retryFailed === undefined ? 0 : value.retryFailed
+  const maxRedo = value.maxRedo === undefined ? 0 : value.maxRedo
+  for (const [name, count] of Object.entries({ retryFailed, maxRedo })) {
+    if (!Number.isSafeInteger(count) || count < 0) throw invalid(`${field}.${name} must be a nonnegative safe integer`)
+  }
+  if (value.review === undefined) {
+    if (value.reviewRequest !== undefined || value.maxRedo !== undefined || value.issuesField !== undefined) {
+      throw invalid(`${field}.review is required when reviewRequest, maxRedo or issuesField is configured`)
+    }
+    return { retryFailed }
+  }
+  const review = identifier(value.review, `${field}.review`)
+  if (!isJsonValue(value.reviewRequest)) throw invalid(`${field}.reviewRequest must be a JSON value`)
+  const reviewRequest = cloneJson(value.reviewRequest, `${field}.reviewRequest`)
+  const issuesField = maxRedo > 0 || value.issuesField !== undefined
+    ? text(value.issuesField, `${field}.issuesField`)
+    : undefined
+  return { retryFailed, review, reviewRequest, maxRedo, ...(issuesField === undefined ? {} : { issuesField }) }
+}
+
+function validateRedoLinks(agent) {
+  const rules = new Map((agent.communication.handoffs ?? []).map(rule => [rule.id, rule]))
+  for (const rule of rules.values()) {
+    if (rule.redo && rule.group) {
+      throw teamError('RP_TEAM_INVALID_CONFIG', `Agent ${agent.id} handoff ${rule.id}.redo requires an ungrouped await handoff`)
+    }
+    if (!rule.redo?.review) continue
+    const field = `Agent ${agent.id} handoff ${rule.id}.redo.review`
+    const reviewer = rules.get(rule.redo.review)
+    if (!reviewer?.verdict || reviewer.mode !== 'await') {
+      throw teamError('RP_TEAM_INVALID_CONFIG', `${field} must identify an await verdict handoff from the same agent`)
+    }
+    if (hasAttemptReference(rule.redo.reviewRequest)) {
+      const reviewers = reviewer.group ? [...rules.values()].filter(peer => peer.group === reviewer.group) : [reviewer]
+      if (reviewers.some(peer => !peer.references)) {
+        throw teamError('RP_TEAM_INVALID_CONFIG', `${field} must enable references on every review lane when reviewRequest uses $self`)
+      }
+    }
+    const visited = new Set([rule.id])
+    for (let next = reviewer; next; next = rules.get(next.redo?.review)) {
+      if (visited.has(next.id)) throw teamError('RP_TEAM_INVALID_CONFIG', `${field} creates a redo cycle`)
+      visited.add(next.id)
+    }
+  }
+}
+
+function hasAttemptReference(value) {
+  if (value === '$self') return true
+  return value !== null && typeof value === 'object' && Object.values(value).some(hasAttemptReference)
+}
+
+function validateVerdictGroups(agent, agents) {
+  const groups = new Map()
+  for (const handoff of agent.communication.handoffs ?? []) {
+    if (!handoff.group) continue
+    const siblings = groups.get(handoff.group) ?? []
+    siblings.push(handoff)
+    groups.set(handoff.group, siblings)
+  }
+  for (const [group, rules] of groups) {
+    const field = `Agent ${agent.id} handoff group ${group}`
+    if (rules.length < 2) throw teamError('RP_TEAM_INVALID_CONFIG', `${field} requires at least two verdict handoffs`)
+    if (rules.some(rule => !rule.verdict || rule.mode !== 'await' || rule.parallel !== true)) {
+      throw teamError('RP_TEAM_INVALID_CONFIG', `${field} requires parallel await verdict handoffs`)
+    }
+    const targets = new Set(rules.map(rule => rule.to))
+    if (targets.size !== rules.length || rules.some(rule => hasPeerPrerequisite(rule.to, targets, agents))) {
+      throw teamError('RP_TEAM_INVALID_CONFIG', `${field} requires distinct targets that do not depend on each other`)
+    }
+  }
+}
+
+function hasPeerPrerequisite(target, peers, agents, visited = new Set()) {
+  if (visited.has(target)) return false
+  visited.add(target)
+  return agents.get(target).execution.after.some(prerequisite => peers.has(prerequisite) ||
+    hasPeerPrerequisite(prerequisite, peers, agents, visited))
 }
 
 function normalizeStatePermissions(value = []) {
@@ -537,27 +967,148 @@ function normalizeAuthority(value = {}) {
   }))
 }
 
-function normalizeAgentExecution(value = {}) {
+function normalizeAgentExecution(value = {}, field) {
   if (!isRecord(value)) throw teamError('RP_TEAM_INVALID_CONFIG', 'Agent execution must be an object')
-  const flags = ['memoryAppend', 'livedHistoryWorldTurn', 'livedHistorySingleGroup', 'recoverSkippedDraftReview', 'livedHistoryGroundRefs', 'livedHistoryFocusedWorld', 'livedHistoryDirectDraftReview', 'livedHistoryTypedSimulation', 'livedHistoryDialoguePremises', 'livedHistorySceneCues', 'livedHistoryPreparedWorldClose', 'livedHistoryReviewPresentation', 'livedHistoryGroundChoices', 'livedHistoryPassageChoices', 'livedHistoryIndependentPremises', 'livedHistoryWriterPresentation', 'livedHistoryParallelDraftReview', 'livedHistoryDraftFactLane', 'livedHistoryDraftPresentationLane']
-  rejectUnknown(value, ['after', 'onFailure', 'trustedTools', 'livedHistoryPhase', ...flags], 'Agent execution')
+  rejectUnknown(value, ['after', 'onFailure', 'trustedTools', 'malformedRetries', 'bracketRepair', 'memoryAppend', 'extension', 'submitSchema', 'provenance', ...legacyExecutionKeys], 'Agent execution')
   const onFailure = value.onFailure ?? 'continue'
   if (!FAILURE_POLICIES.has(onFailure)) throw teamError('RP_TEAM_INVALID_CONFIG', 'Agent onFailure must be continue or stop')
-  const phase = value.livedHistoryPhase
-  if (phase !== undefined && !['world', 'chronicle', 'chronicleProvenance'].includes(phase)) {
-    throw teamError('RP_TEAM_INVALID_CONFIG', 'Invalid Lived History execution phase')
+  const invalid = message => teamError('RP_TEAM_INVALID_CONFIG', message)
+  const { malformedRetries = 0 } = value
+  if (!Number.isInteger(malformedRetries) || malformedRetries < 0 || malformedRetries > 3) {
+    throw invalid('Agent execution.malformedRetries must be an integer from 0 to 3')
   }
-  for (const flag of flags) {
-    if (value[flag] !== undefined && typeof value[flag] !== 'boolean') {
-      throw teamError('RP_TEAM_INVALID_CONFIG', `Agent execution.${flag} must be a boolean`)
-    }
+  if (value.bracketRepair !== undefined && typeof value.bracketRepair !== 'boolean') throw invalid('Agent execution.bracketRepair must be a boolean')
+  const phase = normalizeLegacyPhase(value, invalid)
+  if (value.memoryAppend !== undefined && typeof value.memoryAppend !== 'boolean') throw invalid('Agent execution.memoryAppend must be a boolean')
+  const flags = normalizeLegacyFlags(value, invalid)
+  const submitSchema = value.submitSchema === undefined ? undefined : normalizeValueSchema(value.submitSchema, 'Agent execution.submitSchema')
+  if (submitSchema) {
+    compileSubmitParameters(submitSchema, 'Agent execution.submitSchema')
+    validateSubmitSummary(submitSchema, 'Agent execution.submitSchema')
+    validateSubmitBatchSchema(submitSchema, 'Agent execution.submitSchema')
   }
   return {
     after: normalizeAllowlist(value.after ?? [], 'execution.after', false),
     onFailure,
     trustedTools: uniqueStrings(value.trustedTools ?? [], 'execution.trustedTools'),
-    ...(phase === undefined ? {} : { livedHistoryPhase: phase }),
-    ...Object.fromEntries(flags.filter(flag => value[flag]).map(flag => [flag, true]))
+    ...(malformedRetries ? { malformedRetries } : {}),
+    ...(value.bracketRepair ? { bracketRepair: true } : {}),
+    ...phase,
+    ...(value.memoryAppend ? { memoryAppend: true } : {}),
+    ...(value.extension === undefined ? {} : { extension: value.extension }),
+    ...(submitSchema === undefined ? {} : { submitSchema }),
+    ...(value.provenance === undefined ? {} : { provenance: normalizeProvenance(value.provenance, `${field}.provenance`) }),
+    ...flags
+  }
+}
+
+function normalizeProvenance(value, field) {
+  const invalid = message => teamError('RP_TEAM_INVALID_CONFIG', message)
+  if (!isRecord(value)) throw invalid(`${field} must be an object`)
+  rejectUnknown(value, ['sourceField', 'transcriptSources', 'summarySource', 'quoteField', 'sourceIdField', 'contentFrom', 'dedupeBy', 'maxOps', 'archive'], field)
+  const recordPath = key => concretePointer(value[key], `${field}.${key}`, { field: true })
+  const hostFields = ['/content', '/id', '/active', '/createdAt', '/updatedAt']
+  const sourceField = recordPath('sourceField')
+  if (hostFields.some(path => pointerPathsOverlap(sourceField, path))) throw invalid(`${field}.sourceField must preserve managed record fields`)
+  const transcriptSources = uniqueStrings(value.transcriptSources, `${field}.transcriptSources`)
+  if (!transcriptSources.length) throw invalid(`${field}.transcriptSources must be nonempty`)
+  const summarySource = text(value.summarySource, `${field}.summarySource`)
+  if (transcriptSources.includes(summarySource)) throw invalid(`${field}.summarySource must differ from transcriptSources`)
+  const quoteField = recordPath('quoteField')
+  const sourceIdField = recordPath('sourceIdField')
+  for (const [key, path] of Object.entries({ quoteField, sourceIdField })) {
+    if (['collectionId', 'record', 'key'].includes(pointerParts(path)[0])) {
+      throw invalid(`${field}.${key} must name its own append metadata field`)
+    }
+  }
+  if (pointerPathsOverlap(quoteField, sourceIdField)) throw invalid(`${field}.sourceIdField must differ from quoteField`)
+  if (value.contentFrom !== 'quote') throw invalid(`${field}.contentFrom must be quote`)
+  if (!Array.isArray(value.dedupeBy) || !value.dedupeBy.length) throw invalid(`${field}.dedupeBy must be a nonempty list`)
+  const dedupeBy = [...new Set(value.dedupeBy.map((path, index) => concretePointer(path, `${field}.dedupeBy[${index}]`, { field: true })))]
+  if (!Number.isSafeInteger(value.maxOps) || value.maxOps < 1) throw invalid(`${field}.maxOps must be a positive safe integer`)
+  const archive = value.archive === undefined ? undefined : normalizeProvenanceArchive(value.archive, `${field}.archive`)
+  if (archive) {
+    const { coversField } = archive.requireCoveringSummary
+    if ([...hostFields, sourceField].some(path => pointerPathsOverlap(coversField, path))) {
+      throw invalid(`${field}.archive.requireCoveringSummary.coversField must preserve managed record fields and the source`)
+    }
+    if ([...hostFields, sourceField, coversField].some(path => pointerPathsOverlap(archive.requireStatusIn.field, path))) {
+      throw invalid(`${field}.archive.requireStatusIn.field must preserve managed record fields, the source and summary coverage`)
+    }
+  }
+  return { sourceField, transcriptSources, summarySource, quoteField, sourceIdField, contentFrom: 'quote', dedupeBy,
+    maxOps: value.maxOps, ...(archive === undefined ? {} : { archive }) }
+}
+
+function normalizeProvenanceArchive(value, field) {
+  const invalid = message => teamError('RP_TEAM_INVALID_CONFIG', message)
+  if (!isRecord(value)) throw invalid(`${field} must be an object`)
+  rejectUnknown(value, ['requireCoveringSummary', 'forbidWhen', 'requireStatusIn'], field)
+  const { requireCoveringSummary, requireStatusIn, forbidWhen } = value
+  if (!isRecord(requireCoveringSummary)) throw invalid(`${field}.requireCoveringSummary must be an object`)
+  rejectUnknown(requireCoveringSummary, ['coversField'], `${field}.requireCoveringSummary`)
+  const coversField = concretePointer(requireCoveringSummary.coversField, `${field}.requireCoveringSummary.coversField`, { field: true })
+  if (!isRecord(requireStatusIn)) throw invalid(`${field}.requireStatusIn must be an object`)
+  rejectUnknown(requireStatusIn, ['field', 'values'], `${field}.requireStatusIn`)
+  const path = concretePointer(requireStatusIn.field, `${field}.requireStatusIn.field`, { field: true })
+  const values = uniqueStrings(requireStatusIn.values, `${field}.requireStatusIn.values`)
+  if (!values.length) throw invalid(`${field}.requireStatusIn.values must be nonempty`)
+  if (!Array.isArray(forbidWhen)) throw invalid(`${field}.forbidWhen must be an array`)
+  const forbidden = forbidWhen.map((item, index) => {
+    const location = `${field}.forbidWhen[${index}]`
+    if (!isRecord(item)) throw invalid(`${location} must be an object`)
+    rejectUnknown(item, ['field', 'equals'], location)
+    return { field: concretePointer(item.field, `${location}.field`, { field: true }), equals: cloneJson(item.equals, `${location}.equals`) }
+  })
+  return { requireCoveringSummary: { coversField }, forbidWhen: forbidden, requireStatusIn: { field: path, values } }
+}
+
+function validateProvenanceBinding(policy, submitSchema, field, legacyOperation) {
+  const invalid = message => teamError('RP_TEAM_INVALID_CONFIG', message)
+  if (!legacyOperation && !declaresSubmitBatchField(submitSchema, 'appends')) throw invalid(`${field} requires a typed submitSchema with appends`)
+  const operation = legacyOperation ?? { items: submitSchema.properties.appends.items, field: 'submitSchema.properties.appends.items' }
+  for (const key of ['quoteField', 'sourceIdField']) {
+    let schema = operation.items
+    for (const part of pointerParts(policy[key])) {
+      if (schema?.additionalProperties === false && !Object.hasOwn(schema.properties ?? {}, part)) {
+        throw invalid(`${field}.${key} must be allowed by ${operation.field}`)
+      }
+      schema = valueSchemaAtPath(schema, [part])
+    }
+    if (schema?.type && !['any', 'string'].includes(schema.type)) throw invalid(`${field}.${key} must permit native text`)
+  }
+}
+
+function pointerPathsOverlap(left, right) {
+  return left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`)
+}
+
+function validateSubmitSummary(schema, label) {
+  if (schema.properties?.summary?.type !== 'string' || !schema.required?.includes('summary')) {
+    throw teamError('RP_TEAM_INVALID_CONFIG', `${label} must declare summary as a required string`)
+  }
+}
+
+const submitBatchFields = ['writes', 'appends']
+
+function usesSubmitBatch(schema) {
+  return submitBatchFields.some(field => declaresSubmitBatchField(schema, field))
+}
+
+function validateSubmitBatchSchema(schema, label) {
+  for (const key of submitBatchFields) {
+    if (!declaresSubmitBatchField(schema, key) && !schema.required?.includes(key)) continue
+    const field = schema.properties?.[key]
+    const position = `${label}.properties.${key}`
+    if (field?.type !== 'array') throw teamError('RP_TEAM_INVALID_CONFIG', `${position} must explicitly declare an array`)
+    const item = field.items
+    if (item?.type && !['any', 'object'].includes(item.type)) {
+      throw teamError('RP_TEAM_INVALID_CONFIG', `${position}.items must describe an operation object`)
+    }
+    const required = key === 'writes' ? ['namespace', 'path', 'value', 'expectedVersion'] : ['collectionId', 'record']
+    if (item?.additionalProperties === false && required.some(property => !Object.hasOwn(item.properties ?? {}, property))) {
+      throw teamError('RP_TEAM_INVALID_CONFIG', `${position}.items must allow ${required.join(', ')}`)
+    }
   }
 }
 
@@ -644,7 +1195,12 @@ function validateAgentReferences(agent, agentIds, stateDefinitions) {
     }
     if (trigger.type === 'keyword' && !agent.context.sources.some(source => source.type === 'current_input' && (source.selector === undefined || source.selector === '' || source.selector === '/text'))) throw teamError('RP_TEAM_INVALID_CONFIG', `${agent.name} needs visible current input text for a keyword trigger`)
   }
-  for (const source of agent.context.sources) if (source.agentIds) checkAllowlist(source.agentIds, `${agent.name} context.agentIds`)
+  for (const source of agent.context.sources) {
+    if (source.agentIds) checkAllowlist(source.agentIds, `${agent.name} context.agentIds`)
+    if (source.type === 'state_snapshot' && source.namespace.startsWith('private:') && !agentIds.has(source.namespace.slice('private:'.length))) {
+      throw teamError('RP_TEAM_INVALID_CONFIG', `${agent.name} state snapshot references unknown private agent`)
+    }
+  }
   for (const permission of agent.statePermissions) {
     if (permission.namespace.startsWith('private:') && !agentIds.has(permission.namespace.slice('private:'.length))) {
       throw teamError('RP_TEAM_INVALID_CONFIG', `${agent.name} state permission references unknown private agent`)
@@ -721,63 +1277,43 @@ export function usesParallelHandoffs(config) {
   return config.agents.some(agent => agent.communication?.handoffs?.some(handoff => handoff.parallel === true))
 }
 
-export function usesFastHandoffs(config) {
-  return config.agents.some(agent => agent.communication?.handoffs?.some(handoff => handoff.compactReview ||
-    FAST_HANDOFF_OPTIONS.some(key => handoff[key] === true)))
-}
-
-export function usesPreparedLivedHistory(config) {
-  return config.agents.some(agent => agent.execution?.livedHistoryPhase ||
-    agent.communication?.handoffs?.some(handoff => handoff.scopedReview))
-}
-
-export function usesChronicleProvenance(config) {
-  return config.agents.some(agent => agent.execution?.livedHistoryPhase === 'chronicleProvenance')
-}
-
-export function usesOrderedMemoryAppend(config) {
-  return config.agents.some(agent => agent.execution?.memoryAppend)
-}
-
-export function usesLivedHistoryTurnTools(config) {
-  return config.agents.some(({ execution }) =>
-    execution?.livedHistoryWorldTurn || execution?.livedHistorySingleGroup || execution?.recoverSkippedDraftReview)
-}
-
-export function usesLivedHistoryTypedTurns(config) {
-  return config.agents.some(({ execution }) => execution?.livedHistoryTypedSimulation || execution?.livedHistoryDialoguePremises ||
-    execution?.livedHistoryFocusedWorld && execution?.livedHistorySceneCues)
-}
-
-export function usesLivedHistoryParallelReview(config) {
-  return config.agents.some(({ execution }) => execution?.livedHistoryParallelDraftReview ||
-    execution?.livedHistoryDraftFactLane || execution?.livedHistoryDraftPresentationLane)
-}
-
-export function usesLivedHistoryIndependentReview(config) {
-  return config.agents.some(({ execution }) => execution?.livedHistoryIndependentPremises || execution?.livedHistoryWriterPresentation)
-}
-
-export function usesLivedHistoryRefChoices(config) {
-  return config.agents.some(({ execution }) => execution?.livedHistoryGroundChoices || execution?.livedHistoryPassageChoices)
-}
-
-export function usesLivedHistoryPreparedPublication(config) {
-  return config.agents.some(({ execution }) => execution?.livedHistoryPreparedWorldClose || execution?.livedHistoryReviewPresentation)
-}
-
-export function usesLivedHistoryFocusedHandoffs(config) {
-  return config.agents.some(({ execution }) => execution?.livedHistoryFocusedWorld || execution?.livedHistoryDirectDraftReview)
-}
-
-export function usesLivedHistoryGroundRefs(config) {
-  return config.agents.some(({ execution }) => execution?.livedHistoryGroundRefs)
+export function collaborationMinimumVersion(config, authorParameters) {
+  // bracketRepair (0.9.10) sits between the extension's 0.9.11 keys (sourceInputs, split transcript texts) and its
+  // older ones, which top out at 0.9.8.
+  const extensionMinimum = extensionMinimumVersion(config)
+  if (extensionMinimum === '0.9.11') return extensionMinimum
+  if (config.agents.some(agent => agent.execution?.bracketRepair === true)) return '0.9.10'
+  if (extensionMinimum) return extensionMinimum
+  if (config.agents.some(agent => agent.execution?.malformedRetries > 0)) return '0.9.3'
+  if (config.agents.some(agent => agent.context?.sources?.some(source => source.type === 'state_snapshot'))) return '0.9.2'
+  if (config.knowledge || config.presentation || config.agents.some(agent => agent.context?.sources?.some(source => source.type === 'scoped_records') ||
+    agent.execution?.provenance || usesSubmitBatch(agent.execution?.submitSchema) ||
+    agent.communication?.handoffs?.some(handoff => handoff.citations || handoff.provenance || usesSubmitBatch(handoff.submitSchema)))) return '0.9.0'
+  const newerMember = config.agents.some(agent => agent.execution?.submitSchema || hasHandoffPromptSections(agent.systemPrompt) ||
+    agent.communication?.handoffs?.some(handoff => handoff.submitTool || handoff.verdict || handoff.redo ||
+      usesExtendedValueSchema(handoff.requestSchema) || usesExtendedValueSchema(handoff.responseSchema) ||
+      [handoff.requestSelectors, handoff.responseSelectors].some(selectors => selectors?.some(path => path.split('/').includes('*')))))
+  const newerParameter = authorParameters?.some(parameter => usesExtendedValueSchema(parameter.valueSchema) ||
+    parameter.options?.some(option => Object.values(option.structure?.prompts ?? {}).some(hasHandoffPromptSections)))
+  if (usesExtensionDeclaration(config) || usesLegacyReviewTransport(config) || newerMember || newerParameter ||
+    config.state?.definitions?.some(definition => usesExtendedValueSchema(definition.valueSchema))) return '0.8.0'
+  if (usesParameterStructure(authorParameters)) return '0.7.19'
+  const extensionPatch = legacyMinimumPluginPatch(config)
+  const patch = Math.max(extensionPatch,
+    config.agents.some(agent => agent.execution?.memoryAppend) ? 10 : -1,
+    config.agents.some(agent => agent.communication?.handoffs?.some(handoff => handoff.autoPublish)) ? 7 : -1,
+    usesParallelHandoffs(config) ? 6 : -1,
+    usesTerminalHandoffs(config) ? 5 : -1,
+    usesHandoffReferences(config) ? 4 : -1,
+    usesParameterInsertions(authorParameters) ? 0 : -1)
+  return patch < 0 ? undefined : '0.7.' + patch
 }
 
 export function exportPreset(config) {
   const normalized = normalizeTeamConfig(config)
+  const minimumPluginVersion = collaborationMinimumVersion(normalized, normalized.authorParameters)
   const dependencies = {
-    ...(usesParameterStructure(normalized.authorParameters) ? { minimumPluginVersion: '0.7.19' } : usesLivedHistoryParallelReview(normalized) ? { minimumPluginVersion: '0.7.18' } : usesLivedHistoryIndependentReview(normalized) ? { minimumPluginVersion: '0.7.17' } : usesLivedHistoryRefChoices(normalized) ? { minimumPluginVersion: '0.7.16' } : usesLivedHistoryPreparedPublication(normalized) ? { minimumPluginVersion: '0.7.15' } : usesLivedHistoryTypedTurns(normalized) ? { minimumPluginVersion: '0.7.14' } : usesLivedHistoryFocusedHandoffs(normalized) ? { minimumPluginVersion: '0.7.13' } : usesLivedHistoryGroundRefs(normalized) ? { minimumPluginVersion: '0.7.12' } : usesLivedHistoryTurnTools(normalized) ? { minimumPluginVersion: '0.7.11' } : usesOrderedMemoryAppend(normalized) ? { minimumPluginVersion: '0.7.10' } : usesChronicleProvenance(normalized) ? { minimumPluginVersion: '0.7.9' } : usesPreparedLivedHistory(normalized) ? { minimumPluginVersion: '0.7.8' } : usesFastHandoffs(normalized) ? { minimumPluginVersion: '0.7.7' } : usesParallelHandoffs(normalized) ? { minimumPluginVersion: '0.7.6' } : usesTerminalHandoffs(normalized) ? { minimumPluginVersion: '0.7.5' } : usesHandoffReferences(normalized) ? { minimumPluginVersion: '0.7.4' } : usesParameterInsertions(normalized.authorParameters) ? { minimumPluginVersion: '0.7.0' } : normalized.authorParameters?.length || normalized.memory?.collections?.length || normalized.execution.budget || normalized.agents.some(agent => agent.triggers.some(trigger => ['periodic', 'state_changed', 'message_received', 'keyword'].includes(trigger.type) || trigger.cooldownTurns !== undefined || trigger.id !== undefined)) ? { minimumPluginVersion: '0.4.0' } : normalized.state.definitions.some(item => item.valueSchema) || normalized.agents.some(agent => agent.communication.handoffs?.length) ? { minimumPluginVersion: '0.3.0' } : {}),
+    ...(minimumPluginVersion ? { minimumPluginVersion } : normalized.authorParameters?.length || normalized.memory?.collections?.length || normalized.execution.budget || normalized.agents.some(agent => agent.triggers.some(trigger => ['periodic', 'state_changed', 'message_received', 'keyword'].includes(trigger.type) || trigger.cooldownTurns !== undefined || trigger.id !== undefined)) ? { minimumPluginVersion: '0.4.0' } : normalized.state.definitions.some(item => item.valueSchema) || normalized.agents.some(agent => agent.communication.handoffs?.length) ? { minimumPluginVersion: '0.3.0' } : {}),
     presets: [...new Set(normalized.agents.map(agent => agent.presetId).filter(Boolean))].sort(),
     models: [...new Map(normalized.agents
       .filter(agent => agent.modelRef !== 'inherit')
@@ -792,7 +1328,8 @@ export function exportPreset(config) {
   return {
     format: 'rp-team-preset-v2',
     dependencies,
-    config: { ...normalized, metadata: stripSecrets(normalized.metadata) }
+    config: { ...normalized, metadata: stripSecrets(normalized.metadata),
+      ...(normalized.extensions ? { extensions: portableExtensions(normalized.extensions) } : {}) }
   }
 }
 

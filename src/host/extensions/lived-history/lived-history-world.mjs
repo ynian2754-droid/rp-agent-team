@@ -1,6 +1,6 @@
-import { describeStateToolAccess } from './state-store.mjs'
+import { declarationFor, memberPhase } from '../../../shared/extensions/lived-history.mjs'
+import { describeStateToolAccess } from '../../state-store.mjs'
 
-const namespace = 'shared'
 const lazySources = ['recent_history', 'full_history', 'character_card', 'worldbook']
 const worldSections = /\[\[world:(focused|other)\]\]\s*([\s\S]*?)\[\[\/world\]\]/gu
 const maxPreviousBeatChars = 2400
@@ -11,48 +11,69 @@ const array = items => ({ type: 'array', items })
 const object = properties => ({ type: 'object', additionalProperties: false, properties })
 const strings = array(text)
 
-export const focusedWorldStartParameters = {
-  summary: { ...requiredText, description: 'Briefly identify this beat.' },
-  stimuli: { ...array(object({
-    content: { ...requiredText, description: 'A verbatim passage from the current user input.' },
-    record: { ...object({
-      content: text, storyTime: requiredText, people: { ...strings, required: true },
-      source: { ...text, enum: ['用户'] },
-      perceivers: { ...array(object({ who: requiredText,
-        how: { ...requiredText, enum: ['亲历', '目击', '听说', '可察觉', '不知'] }, what: text })), required: true },
-      weight: { ...requiredText, enum: ['寻常', '要紧', '转折'] },
-      shown: { ...requiredText, enum: ['已呈现', '仅痕迹', '未呈现', '待呈现'] },
-      tags: strings, because: strings, changed: text
-    }), required: true }
-  })), required: true },
-  file: object({
-    player: requiredText, present: { ...strings, required: true },
-    midbeat: array(object({ content: requiredText, when: text })),
-    first: { ...text, description: 'The name of the person who must act first. Omit if unspecified.' }
-  }),
-  settingsLog: object({
-    expectedVersion: { type: 'integer', required: true }, value: { type: 'array', required: true }
-  })
+export function worldStartParameters({ vocab, texts } = declarationFor(), sceneCues = false) {
+  const { eventSource, perception, eventWeight, shown } = vocab
+  const descriptions = texts.tool
+  return {
+    summary: { ...requiredText, description: descriptions.worldStartSummary },
+    stimuli: { ...array(object({
+      content: { ...requiredText, description: descriptions.stimulusContent },
+      record: { ...object({
+        content: text, storyTime: requiredText, people: { ...strings, required: true },
+        source: { ...text, enum: [eventSource.user] },
+        perceivers: { ...array(object({ who: requiredText,
+          how: { ...requiredText, enum: [perception.firsthand, perception.witnessed, perception.hearsay, perception.perceptible, perception.unknown] }, what: text })), required: true },
+        weight: { ...requiredText, enum: [eventWeight.ordinary, eventWeight.important, eventWeight.turning] },
+        shown: { ...requiredText, enum: [shown.presented, shown.trace, shown.unshown, shown.pending] },
+        tags: strings, because: strings, changed: text
+      }), required: true }
+    })), required: true },
+    file: object({
+      player: text, present: { ...strings, required: true },
+      midbeat: array(object({ content: requiredText, when: text })),
+      first: { ...text, description: descriptions.fileFirst },
+      ...(sceneCues ? { sceneCues: { ...array(object({ content: requiredText, perceivers: { ...strings, required: true } })),
+        required: true, description: descriptions.sceneCues } } : {})
+    }),
+    settingsLog: object({
+      expectedVersion: { type: 'integer', required: true }, value: { type: 'array', required: true }
+    })
+  }
 }
-export const focusedWorldStartParametersWithSceneCues = {
-  ...focusedWorldStartParameters,
-  file: object({
-    ...focusedWorldStartParameters.file.properties,
-    sceneCues: { ...array(object({ content: requiredText, perceivers: { ...strings, required: true } })), required: true,
-      description: 'Currently observable details that could change each character’s response, also when an outcome is not known. List only characters who can perceive them.' }
-  })
-}
-const paths = {
-  world: '/canon/world',
-  situations: '/situations',
-  settings_log: '/story/settings-log',
-  events: '/canon/events',
-  hidden: '/canon/hidden'
+
+export const focusedWorldStartParameters = worldStartParameters()
+export const focusedWorldStartParametersWithSceneCues = worldStartParameters(undefined, true)
+
+export function worldSubmitParameters({ preparedWorld, requiredDataFields = [], texts }) {
+  const openRecord = { type: 'object', additionalProperties: true }
+  const json = { type: 'json' }
+  const requiredData = requiredDataFields.length ? ` Required data keys: ${requiredDataFields.join(', ')}.` : ''
+  const attempts = requiredDataFields.includes('attempts')
+    ? ' When a filing receipt supplies the attempts, keep its original {"$ref":"<receipt ref>","pointer":"/groups"}.' : ''
+  return {
+    summary: { ...requiredText, description: 'Short adjudication summary. Include this key on every submission.' },
+    data: { ...openRecord, required: true, description: `Adjudication response object.${requiredData}${attempts}` },
+    events: { ...array(object({ key: { ...text, description: 'Optional local key for $event references.' },
+      record: { ...openRecord, required: true, description: 'Event record with content, storyTime, source, and the configured ledger fields.' }
+    })), description: 'New events in chronological order as [{key,record}]. Put changes to the current scene, agendas, or situations in worldPatch.' },
+    hidden: { ...array(object({ record: { ...openRecord, required: true,
+      description: 'New hidden record with content, people, known_to, surface, ways_out, since, status, and any configured fields.' }
+    })), description: 'New secrets as [{record:{...}}]. Nest all secret fields under record.' },
+    state: { ...array(object({ path: requiredText, value: { ...json, required: true },
+      expectedVersion: { type: 'integer', required: true }
+    })), description: 'Versioned writes as [{path,value,expectedVersion}]. Use paths separate from the worldPatch changes.' },
+    ...(preparedWorld ? { worldPatch: { ...object({
+      now: object({ storyTime: json, place: json, present: json, doing: json }), situations: openRecord,
+      clocks: json, agendas: json, ties: json, offstage_until: json
+    }), description: texts.tool.worldPatch } } : {})
+  }
 }
 
 /** Objective evidence for the adjudicator. Reads use the same per-path ACLs as Team tools. */
 export function createLivedHistoryWorldFacts({ run, agent, stateStore }) {
-  if (agent.execution?.livedHistoryPhase !== 'world') return
+  if (memberPhase(agent) !== 'world') return
+  const { namespace, paths: { world, situations, settingsLog, events, hidden } } = declarationFor(run.config)
+  const paths = { world, situations, settings_log: settingsLog, events, hidden }
   const readable = new Set(describeStateToolAccess(agent, run.config.state.definitions)
     .filter(item => item.namespace === namespace && item.read).map(item => item.path))
   const facts = Object.fromEntries(Object.entries(paths).filter(([, path]) => readable.has(path)).map(([key, path]) => [

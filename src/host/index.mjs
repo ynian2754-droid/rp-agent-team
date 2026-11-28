@@ -11,7 +11,7 @@ import { createTrialApi } from './trials.mjs'
 
 export const name = 'rp-agent-team'
 export const inject = [
-  'agents', 'agentPresets', 'agentTeams', 'eleckoiConversationsApi', 'sessionController',
+  'agents', 'agentPresets', 'eleckoiConversationsApi', 'sessionController',
   'eleckoiCharactersApi', 'eleckoiConversationModelsApi', 'eleckoiAgentPresetsApi',
   'eleckoiCharacterConfigurationApi', 'settings',
   'credentials', 'llm', 'sessions', 'sessionQuery', 'subagents', 'tools', 'attachments', 'pluginManager'

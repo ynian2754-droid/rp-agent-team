@@ -1,0 +1,1113 @@
+{
+  "format": "rp-team-preset-v2",
+  "dependencies": {
+    "minimumPluginVersion": "0.9.0",
+    "presets": [],
+    "models": [],
+    "toolGroups": []
+  },
+  "config": {
+    "schemaVersion": 2,
+    "id": "knowledge-ledger-minimal",
+    "name": "社区阅览室 · 协作账本",
+    "version": "1.0.0",
+    "metadata": {
+      "author": "RP Team",
+      "description": "三人协作示例。用共享知情、依据、出处与归档、事务提交和呈现追踪续写社区阅览室。"
+    },
+    "agents": [
+      {
+        "id": "writer",
+        "name": "执笔",
+        "description": "根据共同知情材料续写阅览室，并提交核验后的正文。",
+        "systemPrompt": "续写社区阅览室里林岚与林哲的一次短互动。先从 reading-room 查看两人共同知道的事实，只采用实际交回、与本轮有关的记录。\n用 collect 向归档员交接 group、people 和 shared。按人传入可见历史的 id 与 storyTime（标为 time），当前公用刺激单列 shared；没有时用空数组。\n向 review 提交 draft。有摘录进入草稿时，用回执里的记录 ID 和实际引文提交逐字 presentation 证明。收到核验后，删修有具体问题的片段，按实际定稿发布正文，保留用户的行动选择。",
+        "modelRef": "inherit",
+        "parameters": {},
+        "presetId": "",
+        "capabilities": [],
+        "compaction": {},
+        "triggers": [
+          {
+            "type": "always"
+          }
+        ],
+        "context": {
+          "sources": [
+            {
+              "type": "current_input"
+            },
+            {
+              "type": "recent_history",
+              "limit": 4
+            },
+            {
+              "type": "scoped_records",
+              "scope": "reading-room",
+              "subjects": {
+                "fixed": [
+                  "林岚",
+                  "林哲"
+                ]
+              }
+            },
+            {
+              "type": "agent_messages",
+              "agentIds": [
+                "archivist",
+                "reviewer"
+              ]
+            }
+          ]
+        },
+        "communication": {
+          "sendTo": [],
+          "receiveFrom": [
+            "archivist",
+            "reviewer"
+          ],
+          "requestTo": [
+            "archivist",
+            "reviewer"
+          ],
+          "requestFrom": [],
+          "handoffs": [
+            {
+              "id": "collect",
+              "to": "archivist",
+              "mode": "await",
+              "timeoutMs": 300000,
+              "onFailure": "return_error",
+              "references": true,
+              "terminal": true,
+              "requestSchema": {
+                "type": "object",
+                "properties": {
+                  "summary": {
+                    "type": "string"
+                  },
+                  "data": {
+                    "type": "object",
+                    "properties": {
+                      "group": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "people": {
+                        "type": "object",
+                        "additionalProperties": true
+                      },
+                      "shared": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "id": {
+                              "type": "string"
+                            },
+                            "time": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "id",
+                            "time"
+                          ],
+                          "additionalProperties": false
+                        }
+                      }
+                    },
+                    "required": [
+                      "group",
+                      "people",
+                      "shared"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "data"
+                ],
+                "additionalProperties": false
+              },
+              "requestSelectors": [
+                "/data/group",
+                "/data/people",
+                "/data/shared"
+              ],
+              "responseSchema": {
+                "type": "object",
+                "properties": {
+                  "summary": {
+                    "type": "string"
+                  },
+                  "data": {
+                    "type": "object",
+                    "properties": {
+                      "beats": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "who": {
+                              "type": "string"
+                            },
+                            "goal": {
+                              "type": "string",
+                              "enum": [
+                                "continue"
+                              ]
+                            },
+                            "grounds": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "ref": {
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "ref"
+                                ],
+                                "additionalProperties": false
+                              }
+                            }
+                          },
+                          "required": [
+                            "who",
+                            "goal",
+                            "grounds"
+                          ],
+                          "additionalProperties": false
+                        }
+                      },
+                      "first": {
+                        "type": "string"
+                      },
+                      "second": {
+                        "type": "string"
+                      },
+                      "cover": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "beats"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "data"
+                ],
+                "additionalProperties": false
+              },
+              "submitTool": true,
+              "submitSchema": {
+                "type": "object",
+                "properties": {
+                  "summary": {
+                    "type": "string"
+                  },
+                  "data": {
+                    "type": "object",
+                    "properties": {
+                      "beats": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "who": {
+                              "type": "string"
+                            },
+                            "goal": {
+                              "type": "string",
+                              "enum": [
+                                "continue"
+                              ]
+                            },
+                            "grounds": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "ref": {
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "ref"
+                                ],
+                                "additionalProperties": false
+                              }
+                            }
+                          },
+                          "required": [
+                            "who",
+                            "goal",
+                            "grounds"
+                          ],
+                          "additionalProperties": false
+                        }
+                      },
+                      "first": {
+                        "oneOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "$local": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "$local"
+                            ],
+                            "additionalProperties": false
+                          }
+                        ]
+                      },
+                      "second": {
+                        "oneOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "$local": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "$local"
+                            ],
+                            "additionalProperties": false
+                          }
+                        ]
+                      },
+                      "cover": {
+                        "oneOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "$local": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "$local"
+                            ],
+                            "additionalProperties": false
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "beats"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "writes": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "namespace": {
+                          "type": "string"
+                        },
+                        "path": {
+                          "type": "string"
+                        },
+                        "value": {
+                          "type": "any"
+                        },
+                        "expectedVersion": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "namespace",
+                        "path",
+                        "value",
+                        "expectedVersion"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "appends": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "collectionId": {
+                          "type": "string"
+                        },
+                        "key": {
+                          "type": "string"
+                        },
+                        "record": {
+                          "type": "object",
+                          "properties": {
+                            "content": {
+                              "type": "string"
+                            },
+                            "storyTime": {
+                              "type": "string"
+                            },
+                            "source": {
+                              "type": "string",
+                              "enum": [
+                                "transcript",
+                                "summary"
+                              ]
+                            },
+                            "weight": {
+                              "type": "string",
+                              "enum": [
+                                "ordinary",
+                                "important",
+                                "turning"
+                              ]
+                            },
+                            "shown": {
+                              "type": "string",
+                              "enum": [
+                                "shown",
+                                "trace",
+                                "unshown",
+                                "pending"
+                              ]
+                            },
+                            "known_to": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "covers": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "perceivers": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "who": {
+                                    "type": "string"
+                                  },
+                                  "how": {
+                                    "type": "string"
+                                  },
+                                  "what": {
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "who",
+                                  "how"
+                                ],
+                                "additionalProperties": false
+                              }
+                            }
+                          },
+                          "required": [
+                            "source",
+                            "storyTime",
+                            "weight",
+                            "shown"
+                          ],
+                          "additionalProperties": true
+                        },
+                        "quote": {
+                          "type": "string"
+                        },
+                        "sourceId": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "collectionId",
+                        "record"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "required": [
+                  "summary",
+                  "data"
+                ]
+              },
+              "citations": {
+                "field": "/beats/*/grounds/*/ref",
+                "actor": "/beats/*/who",
+                "catalog": {
+                  "perActor": "/people/{actor}",
+                  "entries": [
+                    {
+                      "from": "/records",
+                      "id": "/id",
+                      "time": "/time",
+                      "historical": true
+                    }
+                  ],
+                  "fixed": [],
+                  "shared": [
+                    {
+                      "from": "/shared",
+                      "id": "/id",
+                      "time": "/time"
+                    }
+                  ]
+                },
+                "choices": true,
+                "rules": [
+                  {
+                    "when": "/beats/*/goal",
+                    "count": 2,
+                    "historicalOnly": true,
+                    "excludeShared": true,
+                    "issueKind": "insufficient-history",
+                    "note": "引用至少两个不同时点的历史记录。"
+                  }
+                ]
+              },
+              "provenance": {
+                "sourceField": "/source",
+                "transcriptSources": [
+                  "transcript"
+                ],
+                "summarySource": "summary",
+                "quoteField": "/quote",
+                "sourceIdField": "/sourceId",
+                "contentFrom": "quote",
+                "dedupeBy": [
+                  "/storyTime",
+                  "/content"
+                ],
+                "maxOps": 6,
+                "archive": {
+                  "requireCoveringSummary": {
+                    "coversField": "/covers"
+                  },
+                  "forbidWhen": [
+                    {
+                      "field": "/weight",
+                      "equals": "turning"
+                    }
+                  ],
+                  "requireStatusIn": {
+                    "field": "/shown",
+                    "values": [
+                      "shown",
+                      "trace"
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "id": "review",
+              "to": "reviewer",
+              "mode": "await",
+              "timeoutMs": 300000,
+              "onFailure": "return_error",
+              "references": true,
+              "terminal": true,
+              "verdict": {
+                "quoteFrom": "/draft"
+              },
+              "requestSchema": {
+                "type": "object",
+                "properties": {
+                  "summary": {
+                    "type": "string"
+                  },
+                  "data": {
+                    "type": "object",
+                    "properties": {
+                      "draft": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "draft"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "data"
+                ],
+                "additionalProperties": false
+              },
+              "requestSelectors": [
+                "/data/draft"
+              ],
+              "responseSchema": {
+                "type": "object",
+                "properties": {
+                  "summary": {
+                    "type": "string"
+                  },
+                  "data": {
+                    "type": "object",
+                    "properties": {
+                      "pass": {
+                        "type": "boolean"
+                      },
+                      "issues": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "type": "string"
+                            },
+                            "quote": {
+                              "type": "string"
+                            },
+                            "note": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "quote"
+                          ],
+                          "additionalProperties": false
+                        }
+                      }
+                    },
+                    "required": [
+                      "pass",
+                      "issues"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "data"
+                ],
+                "additionalProperties": false
+              },
+              "submitTool": true
+            }
+          ]
+        },
+        "statePermissions": [
+          {
+            "namespace": "shared",
+            "path": "/ledger",
+            "access": "read"
+          },
+          {
+            "namespace": "shared",
+            "path": "/selves",
+            "access": "read"
+          }
+        ],
+        "outputAuthority": {
+          "internal": true,
+          "draft": false,
+          "state": false,
+          "user": true
+        },
+        "execution": {
+          "after": [],
+          "onFailure": "stop",
+          "trustedTools": []
+        }
+      },
+      {
+        "id": "archivist",
+        "name": "归档员",
+        "description": "核对历史依据，原样摘录已发布文字，提交可归档的整理批次。",
+        "systemPrompt": "按请求 group 和 reading-room 共同知情结果整理。用宿主给出的 G 编号为每个 beat 提供至少两个不同历史时点的依据。缺少足够依据时，回交空的 beats。\n只在 published_sources 找逐字出处。用 appends 提交至多两条相关且未重复的摘录，临时键和回执字段分别为 first、second，标记 shown 为 pending。sourceId 和 quote 放在记录外；记录用 transcript 来源、对应 storyTime、ordinary 权重及真实知情人。没有可用出处时省略摘录及回执字段。\n整理旧记录时，用同批覆盖摘要或仍有效的旧摘要提供 covers，只对状态和权重符合条件的确切旧行写 active=false。读当前叶级版本再写，有新摘录时，/notes/latest 指向首条。用单键 {$local: \"first\"} 引用新记录，在一个批次提交。",
+        "modelRef": "inherit",
+        "parameters": {},
+        "presetId": "",
+        "capabilities": [],
+        "compaction": {},
+        "triggers": [
+          {
+            "type": "requested_by_agent",
+            "from": [
+              "writer"
+            ]
+          }
+        ],
+        "context": {
+          "sources": [
+            {
+              "type": "recent_history",
+              "limit": 4
+            },
+            {
+              "type": "agent_messages",
+              "agentIds": [
+                "writer"
+              ]
+            },
+            {
+              "type": "scoped_records",
+              "scope": "reading-room",
+              "subjects": {
+                "fromRequest": "/group"
+              }
+            }
+          ]
+        },
+        "communication": {
+          "sendTo": [
+            "writer"
+          ],
+          "receiveFrom": [],
+          "requestTo": [],
+          "requestFrom": [
+            "writer"
+          ]
+        },
+        "statePermissions": [
+          {
+            "namespace": "shared",
+            "path": "/ledger",
+            "access": "readwrite"
+          },
+          {
+            "namespace": "shared",
+            "path": "/selves",
+            "access": "read"
+          },
+          {
+            "namespace": "shared",
+            "path": "/notes/latest",
+            "access": "readwrite"
+          }
+        ],
+        "outputAuthority": {
+          "internal": true,
+          "draft": false,
+          "state": true,
+          "user": false
+        },
+        "execution": {
+          "after": [],
+          "onFailure": "continue",
+          "trustedTools": []
+        }
+      },
+      {
+        "id": "reviewer",
+        "name": "核验员",
+        "description": "读当前送审稿并逐字指出要删修的片段。",
+        "systemPrompt": "检查这次 review 收到的 draft。逐字引用有状态、知情或行动权限问题的片段，给 issues 写清具体原因。没有问题时提交 pass=true 与空的 issues。",
+        "modelRef": "inherit",
+        "parameters": {},
+        "presetId": "",
+        "capabilities": [],
+        "compaction": {},
+        "triggers": [
+          {
+            "type": "requested_by_agent",
+            "from": [
+              "writer"
+            ]
+          }
+        ],
+        "context": {
+          "sources": [
+            {
+              "type": "agent_messages",
+              "agentIds": [
+                "writer"
+              ]
+            }
+          ]
+        },
+        "communication": {
+          "sendTo": [
+            "writer"
+          ],
+          "receiveFrom": [],
+          "requestTo": [],
+          "requestFrom": [
+            "writer"
+          ]
+        },
+        "statePermissions": [
+          {
+            "namespace": "shared",
+            "path": "/ledger",
+            "access": "read"
+          }
+        ],
+        "outputAuthority": {
+          "internal": true,
+          "draft": false,
+          "state": false,
+          "user": false
+        },
+        "execution": {
+          "after": [],
+          "onFailure": "continue",
+          "trustedTools": []
+        }
+      }
+    ],
+    "state": {
+      "definitions": [
+        {
+          "namespace": "shared",
+          "path": "/ledger",
+          "type": "array",
+          "valueSchema": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "content": {
+                  "type": "string"
+                },
+                "storyTime": {
+                  "type": "string"
+                },
+                "active": {
+                  "type": "boolean"
+                },
+                "source": {
+                  "type": "string"
+                },
+                "weight": {
+                  "type": "string"
+                },
+                "shown": {
+                  "type": "string",
+                  "enum": [
+                    "shown",
+                    "trace",
+                    "unshown",
+                    "pending"
+                  ]
+                },
+                "known_to": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "covers": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "perceivers": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "who": {
+                        "type": "string"
+                      },
+                      "how": {
+                        "type": "string"
+                      },
+                      "what": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "who",
+                      "how"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "id",
+                "content",
+                "storyTime",
+                "active",
+                "source",
+                "weight",
+                "shown"
+              ]
+            }
+          },
+          "default": [
+            {
+              "id": "older-a",
+              "content": "值班员昨晚把蓝封面的借阅簿放回柜台。",
+              "storyTime": "昨晚",
+              "active": true,
+              "source": "observation",
+              "weight": "ordinary",
+              "shown": "shown",
+              "known_to": [
+                "林岚",
+                "林哲"
+              ]
+            },
+            {
+              "id": "older-b",
+              "content": "今天早上，林哲把到期牌挪到了窗边。",
+              "storyTime": "今早",
+              "active": true,
+              "source": "observation",
+              "weight": "ordinary",
+              "shown": "shown",
+              "perceivers": [
+                {
+                  "who": "林岚",
+                  "how": "witnessed",
+                  "what": "今天早上，林哲把到期牌挪到了窗边。"
+                },
+                {
+                  "who": "林哲",
+                  "how": "witnessed",
+                  "what": "今天早上，林哲把到期牌挪到了窗边。"
+                }
+              ]
+            },
+            {
+              "id": "archive-ready",
+              "content": "过期的纸条已经从意见箱旁取下。",
+              "storyTime": "上周五",
+              "active": true,
+              "source": "observation",
+              "weight": "ordinary",
+              "shown": "shown",
+              "known_to": [
+                "林岚",
+                "林哲"
+              ]
+            },
+            {
+              "id": "same-time",
+              "content": "门把上还挂着一截浅蓝的线。",
+              "storyTime": "昨晚",
+              "active": true,
+              "source": "observation",
+              "weight": "ordinary",
+              "shown": "shown",
+              "known_to": [
+                "林岚",
+                "林哲"
+              ]
+            },
+            {
+              "id": "divergent-view",
+              "content": "门后传出了一声响动。",
+              "storyTime": "今早",
+              "active": true,
+              "source": "observation",
+              "weight": "ordinary",
+              "shown": "shown",
+              "perceivers": [
+                {
+                  "who": "林岚",
+                  "how": "witnessed",
+                  "what": "像是门触到了书车。"
+                },
+                {
+                  "who": "林哲",
+                  "how": "witnessed",
+                  "what": "像是谁在挪梯子。"
+                }
+              ]
+            },
+            {
+              "id": "only-lin",
+              "content": "林岚记得这扇门的备用钥匙位置。",
+              "storyTime": "今早",
+              "active": true,
+              "source": "observation",
+              "weight": "ordinary",
+              "shown": "shown",
+              "known_to": [
+                "林岚"
+              ]
+            },
+            {
+              "id": "unknown-mode",
+              "content": "阅览桌后有张新告示。",
+              "storyTime": "今早",
+              "active": true,
+              "source": "observation",
+              "weight": "ordinary",
+              "shown": "shown",
+              "perceivers": [
+                {
+                  "who": "林岚",
+                  "how": "guessed",
+                  "what": "有张新告示。"
+                },
+                {
+                  "who": "林哲",
+                  "how": "guessed",
+                  "what": "有张新告示。"
+                }
+              ]
+            },
+            {
+              "id": "archived",
+              "content": "去年的闭馆通知。",
+              "storyTime": "去年",
+              "active": false,
+              "source": "observation",
+              "weight": "ordinary",
+              "shown": "shown",
+              "known_to": [
+                "林岚",
+                "林哲"
+              ]
+            }
+          ]
+        },
+        {
+          "namespace": "shared",
+          "path": "/selves",
+          "type": "object",
+          "default": {
+            "林岚": {
+              "plans": [
+                {
+                  "text": "问一句借阅牌能否挪近柜台。"
+                },
+                {
+                  "text": "林岚未说出的私人便笺。",
+                  "private": true
+                },
+                {
+                  "text": "林岚已完成的旧安排。",
+                  "done": true
+                }
+              ]
+            },
+            "林哲": {
+              "plans": [
+                {
+                  "text": "把阅览桌留给等候的读者。"
+                },
+                {
+                  "text": "林哲未说出的私人便笺。",
+                  "private": true
+                },
+                {
+                  "text": "林哲已完成的旧安排。",
+                  "done": true
+                }
+              ]
+            }
+          }
+        },
+        {
+          "namespace": "shared",
+          "path": "/notes/latest",
+          "type": "string",
+          "default": ""
+        }
+      ]
+    },
+    "execution": {
+      "concurrency": 2,
+      "maxActivations": 3,
+      "maxPerAgent": 1,
+      "maxDepth": 2
+    },
+    "output": {
+      "agentId": "writer"
+    },
+    "memory": {
+      "collections": [
+        {
+          "id": "ledger",
+          "name": "阅览室账本",
+          "namespace": "shared",
+          "path": "/ledger"
+        }
+      ]
+    },
+    "knowledge": {
+      "scopes": [
+        {
+          "id": "reading-room",
+          "collection": "ledger",
+          "knowers": [
+            {
+              "list": "/known_to"
+            },
+            {
+              "list": "/perceivers",
+              "who": "/who",
+              "mode": "/how",
+              "view": "/what"
+            }
+          ],
+          "knowingModes": [
+            "witnessed"
+          ],
+          "conditionalModes": [
+            {
+              "mode": "detectable",
+              "requires": "view"
+            }
+          ],
+          "sameView": true,
+          "activeWhen": {
+            "/active": true
+          },
+          "subjectMaps": [
+            {
+              "path": "/selves",
+              "privateField": "/private",
+              "doneField": "/done"
+            }
+          ]
+        }
+      ]
+    },
+    "presentation": {
+      "collection": "ledger",
+      "statusField": "/shown",
+      "candidates": {
+        "statusIn": [
+          "pending",
+          "shown"
+        ]
+      },
+      "values": {
+        "full": "shown",
+        "partial": "trace",
+        "none": "unshown",
+        "keepPending": "pending"
+      },
+      "excludeSources": {
+        "field": "/source",
+        "values": [
+          "summary"
+        ]
+      },
+      "proof": "writer",
+      "downgradeIssueKinds": [
+        "unsupported-fact"
+      ]
+    }
+  }
+}

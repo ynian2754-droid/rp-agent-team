@@ -12,10 +12,10 @@ export function readTeamContext({ member, run, stateStore }) {
   }, { messages: run.communication.allMessages(), drafts: run.drafts }).sources
 }
 
-export function registerContextTools({ agentCtx, defineTool, member, run, stateStore, assertActiveCaller, attachments, record }) {
+export function registerContextTools({ agentCtx, defineTool, member, run, stateStore, assertActiveCaller, attachments, record, offersTool = () => true }) {
   const disposers = []
   const output = { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] }
-  const register = definition => disposers.push(agentCtx.tools.register(defineTool({
+  const register = definition => offersTool(definition.name) && disposers.push(agentCtx.tools.register(defineTool({
     ...definition, output, isConcurrencySafe: () => true,
     async execute(args, exec) {
       assertActiveCaller(exec.agent)

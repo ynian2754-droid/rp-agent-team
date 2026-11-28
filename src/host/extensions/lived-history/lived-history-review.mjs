@@ -1,7 +1,10 @@
-import { teamError } from '../shared/schema.mjs'
-import { MISSING, parsePointer, readPath } from './handoff-refs.mjs'
-import { describeStateToolAccess, projectStateValueForAgent } from './state-store.mjs'
-import { simulationEvidenceCatalog } from './lived-history-sim-evidence.mjs'
+import { declarationFor, directDraftReviewFor, isDraftLane, memberOption, renderExtensionText, requestHasRole } from '../../../shared/extensions/lived-history.mjs'
+import { teamError } from '../../../shared/schema.mjs'
+import { MISSING, parsePointer, readPath } from '../../handoff-refs.mjs'
+import { describeStateToolAccess, projectStateValueForAgent } from '../../state-store.mjs'
+import { validateVerdict } from '../../verdicts.mjs'
+import { evaluateCitationActor } from '../../citations.mjs'
+import { proposedSimulationCitations, simulationCitationOptions, simulationEvidenceIndex } from './lived-history-sim-evidence.mjs'
 const actorFields = ['who', 'says', 'does', 'withheld', 'if_then']
 const worldFields = ['tier', 'now', 'refusal', 'established', 'perceivable', 'surface', 'not_reveal', 'open']
 const reviewSections = /\[\[review:(simulation|draft)\]\]\s*([\s\S]*?)\[\[\/review\]\]/gu
@@ -10,17 +13,6 @@ const choiceInstructions = /\[\[review-presentation:(quotes|passages)\]\]\s*([\s
 const premiseInstructions = /\[\[review-premises:(legacy|independent)\]\]\s*([\s\S]*?)\[\[\/review-premises\]\]/gu
 const draftLaneSections = /\[\[review-lane:(fact|presentation)\]\]\s*([\s\S]*?)\[\[\/review-lane\]\]/gu
 const draftSettings = /\[\[review-setting:(shared|fact|presentation)\]\]\s*([\s\S]*?)\[\[\/review-setting\]\]/gu
-const requiredText = { type: 'string', required: true }
-
-export const directDraftReviewParameters = {
-  pass: { type: 'boolean', required: true },
-  issues: { type: 'array', required: true, items: {
-    type: 'object', additionalProperties: false, properties: {
-      kind: requiredText, quote: requiredText, note: requiredText
-    }
-  } }
-}
-
 export function scopedReviewPrompt(prompt, kind, { directDraftReview = false, passageChoices = false, independentPremises = false, draftLane } = {}) {
   const lane = kind === 'draft' && directDraftReview ? draftLane : undefined
   let lanePrompt
@@ -37,10 +29,10 @@ export function scopedReviewPrompt(prompt, kind, { directDraftReview = false, pa
     .replace(reviewSections, (_section, sectionKind, body) => sectionKind === kind ? direct || body.trim() : '')
 }
 
-export function scopedDraftLane(request, agent) {
-  if (request?.compactReview !== 'draft' || !agent.execution?.livedHistoryDirectDraftReview) return undefined
-  if (request.handoffId === 'check-draft' && agent.execution.livedHistoryDraftFactLane) return 'fact'
-  if (request.handoffId === 'check-draft-presentation' && agent.execution.livedHistoryDraftPresentationLane) return 'presentation'
+export function scopedDraftLane(request, agent, config) {
+  if (request?.compactReview !== 'draft' || !directDraftReviewFor(config, request, agent)) return undefined
+  if (isDraftLane(config, request, 'fact') && (request.group || memberOption(agent, 'draftFactLane'))) return 'fact'
+  if (isDraftLane(config, request, 'presentation') && (request.group || memberOption(agent, 'draftPresentationLane'))) return 'presentation'
 }
 
 export function projectDraftLaneMessage(message, lane) {
@@ -60,7 +52,7 @@ export function projectDraftLaneMessage(message, lane) {
   return { ...message, data }
 }
 
-export function prepareReviewData(kind, data, currentInput) {
+export function prepareReviewData(kind, data, currentInput, config, evidence) {
   if (!isRecord(data)) return data
   if (kind === 'draft') {
     if (!isRecord(data.world_return)) return data
@@ -75,16 +67,29 @@ export function prepareReviewData(kind, data, currentInput) {
   }
 
   const { packs, beats } = data
+  const declaration = declarationFor(config)
   if (!Array.isArray(packs) || !Array.isArray(beats)) return data
   if (packs.length !== beats.length || packs.some((pack, index) => !isRecord(pack) || !Array.isArray(beats[index]))) {
-    throw teamError('RP_TEAM_HANDOFF_REQUEST_INVALID', 'Each simulation review pack needs the corresponding array of beats')
+    throw teamError('RP_TEAM_HANDOFF_REQUEST_INVALID', declaration.texts.reviewError.packBeatMismatch)
   }
   return {
     ...data,
-    precheck: packs.flatMap((pack, index) => simulationFindings(pack, beats[index])),
+    precheck: packs.flatMap((pack, index) => {
+      const options = reviewSimulationCitations(config, evidence, index)
+      return simulationFindings(pack, beats[index], declaration, options)
+    }),
     packs: packs.map(pack => select(pack, ['slot', 'player', 'group', 'now', 'stimulus', 'relay', 'facing'])),
     beats: beats.map(group => group.map(beat => isRecord(beat) ? select(beat, [...actorFields, 'self_explanation']) : beat))
   }
+}
+
+function reviewSimulationCitations(config, evidence, index) {
+  const material = evidence?.references?.find(ref => ref.side === 'request' && !ref.pointer && ref.at === '/packs/' + index)
+  const result = evidence?.references?.find(ref => ref.side === 'result' && ref.pointer === '/beats' && ref.at === '/beats/' + index)
+  if (!material || material.ref !== result?.ref) return undefined
+  const row = evidence.rows.find(row => row.ref === material.ref && row.from === evidence.from && row.status === 'completed' &&
+    row.sourceExecutionId === String(evidence.executionId ?? ''))
+  return simulationCitationOptions(config, row)
 }
 
 /** Attach metadata for the exact facts under review, plus direct authorized causes for dialogue checks. */
@@ -94,8 +99,8 @@ export function scopedReviewEvidence(kind, message, { run, agent, stateStore }) 
     (Array.isArray(message.data.packs) ? message.data.packs.flatMap(pack => Array.isArray(pack?.stimulus) ? pack.stimulus : []) : [])
   const ids = new Set((Array.isArray(facts) ? facts : []).map(fact => fact?.event).filter(id => typeof id === 'string' && id))
   if (!ids.size) return []
-  const namespace = 'shared'
-  const path = run.config.memory?.collections?.find(collection => collection.id === 'events' && collection.namespace === namespace)?.path
+  const { namespace, paths, vocab } = declarationFor(run.config)
+  const path = run.config.memory?.collections?.find(collection => collection.path === paths.events && collection.namespace === namespace)?.path
   if (!describeStateToolAccess(agent, run.config.state.definitions).some(access =>
     access.namespace === namespace && access.path === path && access.read)) return []
   const { value } = stateStore.read({ conversationId: run.conversationId, runId: run.runId, agentId: agent.id, namespace, path })
@@ -106,11 +111,11 @@ export function scopedReviewEvidence(kind, message, { run, agent, stateStore }) 
     ...(Array.isArray(event.perceivers) ? { perceivers: event.perceivers.filter(isRecord)
       .map(perceiver => select(perceiver, ['who', 'how'])) } : {})
   }))
-  if (kind !== 'draft' || !agent.execution?.livedHistoryDialoguePremises || agent.execution.livedHistoryIndependentPremises) return evidence
+  if (kind !== 'draft' || !memberOption(agent, 'dialoguePremises') || memberOption(agent, 'independentPremises')) return evidence
   const causalRefs = new Set(matches.flatMap(event => Array.isArray(event.because) ? event.because : []))
   for (const event of events) {
     if (event?.active === false || !causalRefs.has(event?.id) || ids.has(event.id) ||
-      event.shown !== '已呈现' || typeof event.content !== 'string') continue
+      event.shown !== vocab.shown.presented || typeof event.content !== 'string') continue
     evidence.push({ ...select(event, ['id', 'storyTime', 'source', 'shown', 'content']), relation: 'cause',
       ...(Array.isArray(event.perceivers) ? { perceivers: event.perceivers.filter(isRecord)
         .map(perceiver => select(perceiver, ['who', 'how'])) } : {}) })
@@ -120,12 +125,12 @@ export function scopedReviewEvidence(kind, message, { run, agent, stateStore }) 
 
 /** Facts from the ledger before this turn, confined to current references and their direct causes. */
 export function scopedDraftPremiseEvidence(message, { run, agent, stateStore }) {
-  if (!agent.execution?.livedHistoryIndependentPremises) return []
+  if (!memberOption(agent, 'independentPremises')) return []
   const rows = message?.data?.world_return?.established
   const ids = new Set((Array.isArray(rows) ? rows : []).map(fact => fact?.event).filter(id => typeof id === 'string' && id))
   if (!ids.size) return []
-  const namespace = 'shared'
-  const path = run.config.memory?.collections?.find(collection => collection.id === 'events' && collection.namespace === namespace)?.path
+  const { namespace, paths, vocab } = declarationFor(run.config)
+  const path = run.config.memory?.collections?.find(collection => collection.path === paths.events && collection.namespace === namespace)?.path
   if (!path || !describeStateToolAccess(agent, run.config.state.definitions).some(access =>
     access.namespace === namespace && access.path === path && access.read)) return []
   const { state } = stateStore.status({ conversationId: run.conversationId, runId: run.runId })
@@ -134,9 +139,9 @@ export function scopedDraftPremiseEvidence(message, { run, agent, stateStore }) 
   const ledger = projectStateValueForAgent(agent, namespace, path, baseValue)
   if (!Array.isArray(ledger)) return []
   const eligible = event => isRecord(event) && event.active !== false && typeof event.content === 'string' &&
-    !['正文越权', '摘要'].includes(event.source) &&
-    (event.shown === '已呈现' || (event.source === '开卷' && event.shown === '未呈现' &&
-      event.perceivers?.some(person => person?.how === '亲历' || person?.how === '目击')))
+    ![vocab.eventSource.overreach, vocab.eventSource.summary].includes(event.source) &&
+    (event.shown === vocab.shown.presented || (event.source === vocab.eventSource.opening && event.shown === vocab.shown.unshown &&
+      event.perceivers?.some(person => person?.how === vocab.perception.firsthand || person?.how === vocab.perception.witnessed)))
   const causes = new Set(ledger.filter(event => ids.has(event?.id) && eligible(event))
     .flatMap(event => Array.isArray(event.because) ? event.because : []))
   return ledger.filter(event => (ids.has(event?.id) || causes.has(event?.id)) && eligible(event)).map(event => ({
@@ -150,10 +155,10 @@ export function scopedDraftPremiseEvidence(message, { run, agent, stateStore }) 
 export function scopedDraftSceneEvidence(request, run) {
   if (request?.compactReview !== 'draft' || !request.worldReviewRequestId) return []
   const rows = run.handoffRequests ?? []
-  const world = rows.find(row => row.requestId === request.worldReviewRequestId && row.handoffId === 'ask-world' &&
+  const world = rows.find(row => row.requestId === request.worldReviewRequestId && requestHasRole(run.config, row, 'adjudicate') &&
     row.status === 'completed' && row.from === request.from && row.sourceExecutionId === request.sourceExecutionId)
   if (!world?.targetExecutionId) return []
-  const files = rows.filter(row => row.handoffId === 'ask-file' && row.status === 'completed' && row.from === world.to &&
+  const files = rows.filter(row => requestHasRole(run.config, row, 'file') && row.status === 'completed' && row.from === world.to &&
     (world.worldReviewFileRequestId ? row.requestId === world.worldReviewFileRequestId : row.sourceExecutionId === world.targetExecutionId))
   if (files.length !== 1) return []
   const cues = files[0].request?.data?.sceneCues
@@ -163,59 +168,56 @@ export function scopedDraftSceneEvidence(request, run) {
 }
 
 /** A scoped negative verdict must identify a real problem and refer to the original draft. */
-export function validateScopedReviewVerdict(request, verdict) {
-  if (typeof verdict?.pass !== 'boolean' || !Array.isArray(verdict.issues)) {
-    throw teamError('RP_TEAM_HANDOFF_RESPONSE_INVALID', 'Review must return pass and issues')
-  }
-  if (verdict.pass !== (verdict.issues.length === 0)) {
-    throw teamError('RP_TEAM_HANDOFF_RESPONSE_INVALID', 'Review pass must be true exactly when issues is empty')
-  }
-  if (request.compactReview !== 'draft') return
-  const draft = request.request?.data?.draft
-  for (const issue of verdict.issues) {
-    if (typeof issue?.quote !== 'string' || !issue.quote.trim() || typeof draft !== 'string' || !draft.includes(issue.quote)) {
-      throw teamError('RP_TEAM_HANDOFF_RESPONSE_INVALID', 'Quote the exact words from the reviewed draft for each issue')
-    }
-  }
-}
-
-export function simulationFindings(pack, beats) {
-  if (!isRecord(pack) || !Array.isArray(beats)) return []
-  return beats.filter(isRecord).flatMap(beat => {
-    const who = beat.who
-    const report = (kind, note) => ({ who, kind, note })
-    if (typeof who === 'string' && who === pack.player) {
-      return [report('替用户角色写', '回执把用户角色列成了推演行动者。')]
-    }
-    if (typeof who !== 'string' || !Array.isArray(beat.grounds)) return []
-    const actor = isRecord(pack.people) && Object.hasOwn(pack.people, who) ? pack.people[who] : {}
-    const stimulus = new Set((Array.isArray(pack.stimulus) ? pack.stimulus : [])
-      .filter(isRecord).map(item => item.event).filter(event => typeof event === 'string'))
-    const sources = simulationEvidenceCatalog(actor, { includeSelf: Array.isArray(actor.ground_refs), stimulus: pack.stimulus })
-    const refs = [...new Set(beat.grounds.map(ground => ground?.ref).filter(ref => typeof ref === 'string'))]
-    const missing = refs.filter(ref => !sources.has(ref))
-    const findings = missing.map(ref => report('依据不在材料包', `依据 ${ref} 不在 ${who} 的授权材料里。`))
-    if (typeof beat.departs === 'string' && beat.departs.trim()) {
-      const past = new Map()
-      for (const ref of refs) {
-        const source = sources.get(ref)
-        if (!source?.historical || stimulus.has(source.origin)) continue
-        const older = past.get(source.origin)
-        if (!older || !older.time) past.set(source.origin, source)
-      }
-      const dated = new Set([...past.values()].map(source => source.time).filter(Boolean))
-      const undated = [...past.values()].filter(source => !source.time).length
-      if (dated.size + undated < 2) findings.push(report('背离缺依据', '背离需要来自至少两个时期的在先记录，本轮刺激不能充作先例。'))
-    }
-    return findings
+export function validateScopedReviewVerdict(request, verdict, declaration = declarationFor()) {
+  validateVerdict(verdict, {
+    quoteText: request.request?.data?.draft, requireQuote: request.compactReview === 'draft', messages: declaration.texts.reviewError
   })
 }
 
-export function validateSimulationEvidence(pack, beats) {
-  const findings = simulationFindings(pack, beats)
+export function simulationFindings(pack, beats, declaration = declarationFor(), options) {
+  const { vocab: { issueKind }, texts: { review } } = declaration
+  if (!isRecord(pack) || !Array.isArray(beats)) return []
+  if (options) return proposedSimulationCitations(pack, beats, options, declaration).findings
+    .map(item => simulationFinding(item, issueKind, review))
+  const sharedOrigins = new Set((Array.isArray(pack.stimulus) ? pack.stimulus : [])
+    .filter(isRecord).map(item => item.event).filter(event => typeof event === 'string'))
+  return beats.filter(isRecord).flatMap(beat => {
+    const { who } = beat
+    if (typeof who !== 'string') return []
+    // Actor control is still checked before any citation diagnostics, including older beats with no grounds array.
+    if (who !== pack.player && !Array.isArray(beat.grounds)) return []
+    const actor = isRecord(pack.people) && Object.hasOwn(pack.people, who) ? pack.people[who] : {}
+    const sourceIndex = simulationEvidenceIndex(actor, { includeSelf: Array.isArray(actor?.ground_refs), stimulus: pack.stimulus, declaration })
+    const refs = Array.isArray(beat.grounds) ? beat.grounds.flatMap(ground => typeof ground?.ref === 'string' ? [{ ref: ground.ref }] : []) : []
+    const rules = typeof beat.departs === 'string' && beat.departs.trim() ? [{
+      count: 2, historicalOnly: true, excludeShared: true, issueKind: issueKind.departureGrounds, note: review.departureGroundsNote
+    }] : []
+    return evaluateCitationActor({ who, sourceIndex, refs, sharedOrigins, forbiddenActor: pack.player,
+      forbiddenKind: issueKind.playerControl, rules, countUndated: true }).map(item => simulationFinding(item, issueKind, review))
+  })
+}
+
+function simulationFinding({ who, kind, note, reason, ref }, issueKind, review) {
+  if (reason === 'forbidden-actor') return { who, kind, note: review.playerControlNote }
+  if (reason === 'min-distinct-times') return { who, kind, note }
+  return { who, kind: issueKind.missingGround, note: renderExtensionText(review.missingGroundNote, { ref, who }) }
+}
+
+export function validateSimulationEvidence(pack, beats, declaration = declarationFor()) {
+  rejectInvalidSimulationEvidence(simulationFindings(pack, beats, declaration), declaration)
+}
+
+export function submitDeclaredSimulation(pack, beats, options, declaration, restoreChoices) {
+  const { data, findings } = proposedSimulationCitations(pack, beats, options, declaration, restoreChoices)
+  const { vocab: { issueKind }, texts: { review } } = declaration
+  rejectInvalidSimulationEvidence(findings.map(item => simulationFinding(item, issueKind, review)), declaration)
+  return data.beats
+}
+
+function rejectInvalidSimulationEvidence(findings, declaration) {
   if (findings.length) {
     throw teamError('RP_TEAM_SIMULATION_EVIDENCE_INVALID',
-      `${findings.map(item => item.note).join(' ')} 只改 grounds 和依赖无效依据的部分，使用该人物材料包中的 ground_refs。`)
+      renderExtensionText(declaration.texts.review.simulationCorrection, { notes: findings.map(item => item.note).join(' ') }))
   }
 }
 

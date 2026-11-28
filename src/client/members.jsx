@@ -2,12 +2,14 @@ import { React } from './react.js'
 import { t } from './i18n.js'
 import { drafts, workspaceUi, useKeyed } from './client-state.js'
 import { addAgent, removeAgent, validJsonShape } from './editor-model.js'
-import { dropMemberBuffers, editConfig, editMember, setRawJson, tabForSection } from './draft-state.js'
+import { editConfig, editMember, removeMemberDraft, setRawJson, tabForSection } from './draft-state.js'
 import { memberIssues, modelInfo, presetInfo, peersFor, sourceTypes, stateCounts } from './summaries.js'
 import { labelList, nameList } from './format.js'
 import { triggerSummary } from './explain.js'
-import { ConfirmButton, Icon, Segmented, Sigil } from './fields.jsx'
+import { ConfirmButton, Icon, More, Segmented, Sigil } from './fields.jsx'
 import { CommunicationSection, ContextSection, ModelSection, OutputSection, PromptSection, StateSection, TriggerSection } from './member-sections.jsx'
+import { ValueView } from './author-pages.jsx'
+import { typedBuffers } from './typed-field.jsx'
 
 const REFERENCE_ISSUES = new Set(['missingProvider', 'missingModel', 'missingPreset', 'brokenPreset'])
 export const SECTIONS = ['identity', 'trigger', 'context', 'communication', 'state', 'output']
@@ -65,7 +67,7 @@ function rosterMeta(member, config) {
   return parts.join(' · ')
 }
 
-export function MembersPage({ conversationId, editor, snapshot, changes }) {
+export function MembersPage({ conversationId, editor, snapshot, changes, validation }) {
   const config = editor.draft
   const options = snapshot.options
   const ui = useKeyed(workspaceUi, conversationId)
@@ -104,7 +106,9 @@ export function MembersPage({ conversationId, editor, snapshot, changes }) {
   const remove = () => update(state => {
     const draft = removeAgent(state.draft, member.id)
     if (draft === state.draft) return state
-    return { ...dropMemberBuffers(editConfig(state, draft), member.id), selectedId: draft.agents[0].id, view: 'roster' }
+    const removed = removeMemberDraft(state, draft, member.id, conversationId)
+    typedBuffers.removeWhere(key => removed.typedPrefixes.some(prefix => key.startsWith(prefix)))
+    return removed.state
   })
 
   const edit = (changes, options) => update(state => editMember(state, member.id, changes, options))
@@ -193,11 +197,23 @@ export function MembersPage({ conversationId, editor, snapshot, changes }) {
           : tab === 'model' ? <ModelSection {...props} />
             : tab === 'trigger' ? <TriggerSection {...props} />
               : tab === 'context' ? <ContextSection {...props} />
-                : tab === 'links' ? <CommunicationSection {...props} />
+                : tab === 'links' ? <>
+                  {member.execution.extension ? <MemberExtension extension={member.execution.extension} validation={validation} /> : null}
+                  <CommunicationSection {...props} />
+                </>
                   : <><StateSection {...props} /><OutputSection {...props} /></>}
       </div>
     </div>
   </div>
+}
+
+function MemberExtension({ extension, validation }) {
+  return <section className="rp-team-block">
+    <h3>{t('author.memberExtension')}</h3>
+    <p className="rp-team-note">{extension.id} · {extension.role}</p>
+    <More summary={t('author.extensionOptions')}><ValueView value={extension.options} /></More>
+    {validation ? <p className="rp-team-callout is-error" role="alert">{validation}</p> : null}
+  </section>
 }
 
 /** What the controls below currently add up to, plus anything that needs fixing. */

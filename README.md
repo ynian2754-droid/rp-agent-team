@@ -2,29 +2,32 @@
 
 **Build configurable character cognition teams for roleplay.** Give each agent its own knowledge, memory, model, tools, triggers and authority, then let the team produce one reply inside the normal ElecKoi chat.
 
-Version **0.7.19** supports the ElecKoi v0.3.0 Windows host through its matching supplement. An author option can select the active roster and replace full member prompts before the turn starts. The 「经历」 enhanced preset uses host-built material packets, batched simulation and world-state submissions, and two parallel draft reviews. The host derives event presentation from the final published text. [Release notes](CHANGELOG.md) · [Runtime contract](docs/adaptation-0.5.0/CONTRACT.md) · [Installation guide](docs/install-guide.zh-CN.md)
+Version **0.9.0** adds role-scoped knowledge, citation checking, presentation tracking, verified excerpts and archives, and atomic state submissions. Configure these capabilities in the author editor and use Rehearsal Check to inspect effective prompts, scoped records and citation choices from saved state and a sample handoff. This check is read-only and makes no model calls. [Changelog](CHANGELOG.md) · [Runtime contract](docs/adaptation-0.5.0/CONTRACT.md) · [Installation guide](docs/install-guide.zh-CN.md)
 
-The Windows x64 target is ElecKoi `0.3.0` at `b0f4a5d`, with DSH `0.2.2-rc.1`. Apply the matching host supplement for transactional turn state, durable receipts, archive identity mapping, headless rehearsal and public trajectory components. [Windows source](https://github.com/eleckoi/ElecKoi/commit/b0f4a5dada412acb595d58678c7f468fec866eb0) · [Compatibility](COMPATIBILITY.md)
+RP Agent Team `0.9.11` targets ElecKoi `0.3.3` for Windows x64 with DSH `0.2.2-rc.3`. Use the matching host supplement for transactional turn state, durable receipts, archive identity mapping, scoped tool declarations, headless rehearsal and trajectory integration. [ElecKoi v0.3.3](https://github.com/eleckoi/ElecKoi/releases/tag/v0.3.3) · [Compatibility](COMPATIBILITY.md)
 
 ## Install
 
-1. Download the [0.7.19 release archive](https://github.com/ynian2754-droid/rp-agent-team/releases/tag/v0.7.19) or build it locally with `pnpm pack:dshbundle`. Select the patch for your Windows host from the [host supplement table](host-patch/README.md).
-2. Follow [Install and upgrade](docs/install-guide.zh-CN.md) to patch the supported ElecKoi source, build it and import the archive through the DSH plugin manager.
+1. To build the 0.9.11 archive, install the dependencies and run `pnpm pack:dshbundle`.
+2. Build ElecKoi v0.3.3 with the corresponding host supplement. Open an independent profile for v0.3.3 and import `rp-team-dsh-roleplay-team-0.9.11.tgz` in the DSH plugin manager. [Earlier host supplements](host-patch/README.md) · [Historical installation and upgrade notes](docs/install-guide.zh-CN.md)
 3. Open a roleplay chat and enable **角色团队** in the composer. Disable it any time to return to ordinary chat on the next turn.
 
 ### Download presets · 预设下载
 
-Choose a `.rp-team.json` file from the [preset repository](https://github.com/ynian2754-droid/rp-agent-team-presets), or [download all presets and rehearsal scenarios as a ZIP](https://github.com/ynian2754-droid/rp-agent-team-presets/archive/refs/heads/main.zip). Import the preset in ElecKoi under **角色团队 → 预设**.
+Import a `.rp-team.json` file in ElecKoi under **角色团队 → 预设**. The existing 「经历」 standard `0.3.24-rc12` and enhanced `0.3.27-rc12` files require RP Agent Team 0.9.8 or later and can be imported into 0.9.11. [Preset repository](https://github.com/ynian2754-droid/rp-agent-team-presets) · [Download public presets and scenarios as a ZIP](https://github.com/ynian2754-droid/rp-agent-team-presets/archive/refs/heads/main.zip)
 
-Read the [creator manual in Chinese](docs/user-manual.zh-CN.md) or the [full authoring guide](docs/authoring-0.4.0.md) before building a preset. The `examples/` folder contains ready-to-import team and rehearsal examples.
+Read the [creator manual in Chinese](docs/user-manual.zh-CN.md) or the [full authoring guide](docs/authoring-0.4.0.md) before building a preset. The three-member reading-room preset exercises all five 0.9.0 declarations and can be imported from the file. The examples folder also contains rehearsal scenarios. [Reading-room preset](examples/knowledge-ledger-minimal.json) · [Examples](examples/)
 
 ## What it does
 
 - Define any number of agents without fixed built-in job types.
 - Control triggers, visible context, communication, state access, tools, execution and who may publish the reply.
+- Give a handoff its own native submission arguments, a separate reply schema, and prompt sections tied to the inbound handoff.
+- Join parallel verdicts before publication and assign retry or redo rules to waiting handoffs.
 - Rehearse author-written multi-turn inputs in a separate DSH profile and compare two configurations from the same frozen chat snapshot.
 - Share presets and reusable components with stable parameter bindings.
-- Let agents search and update memories stored in permission-checked team state.
+- Let agents search permission-checked team memories and see records according to what their characters know.
+- Validate citations and excerpts against authorized evidence, submit state changes as a batch, and derive ledger status from the published reply.
 - Limit each run by real model request count, provider-reported tokens and elapsed time.
 - Inspect real model requests, tool calls and results in the host's trajectory view.
 
@@ -39,7 +42,7 @@ pnpm test
 pnpm pack:dshbundle
 ```
 
-The installable archive is written to `DSHbundle/`. Generated bundles and build output stay out of Git; release archives are attached to GitHub Releases.
+The packaging command writes the installable archive into `DSHbundle/`. Generated bundles and build output stay out of Git.
 
 ## Team panel and UI preview
 

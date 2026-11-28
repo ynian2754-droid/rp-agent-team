@@ -58,6 +58,65 @@ export function actualTokenUsage(event) {
   }
 }
 
+/** Observe the native request stream without retaining any content from its chunks. */
+export function measureModelStream(next, record, release, signal) {
+  const startedAt = new Date().toISOString()
+  const start = performance.now()
+  const elapsed = () => Math.round(performance.now() - start)
+  const first = {}
+  const last = {}
+  let usage
+  let outcome
+  const finish = () => {
+    const endMs = elapsed()
+    record({ startedAt, ...first, endMs,
+      ...(last.reasoning === undefined ? {} : { reasoningMs: last.reasoning - first.firstReasoningMs }),
+      ...(last.toolArgs === undefined ? {} : { toolArgsMs: last.toolArgs - first.firstToolArgsMs }),
+      outcome, ...pick(usage ?? {}, ['inputTokens', 'outputTokens', 'cacheReadTokens']) })
+  }
+  const failed = error => {
+    outcome = signal?.aborted || error?.name === 'AbortError' ? 'aborted' : 'error'
+    finish()
+    throw error
+  }
+  function observe(stream) {
+    if (!stream?.[Symbol.asyncIterator]) { release(); return stream }
+    return (async function* () {
+      try {
+        for await (const chunk of stream) {
+          const at = elapsed()
+          first.firstChunkMs ??= at
+          if (chunk?.type === 'reasoning-delta' && chunk.text) {
+            first.firstReasoningMs ??= at
+            last.reasoning = at
+          }
+          if (chunk?.type === 'text-delta' && chunk.text) first.firstTextMs ??= at
+          if (chunk?.type === 'tool-call-delta' && chunk.argumentsDelta) {
+            first.firstToolArgsMs ??= at
+            last.toolArgs = at
+          }
+          if (chunk?.type === 'usage') usage = { ...usage, ...actualTokenUsage({ data: { chunk } }) }
+          if (chunk?.type === 'finish') outcome = chunk.reason?.kind
+          yield chunk
+        }
+        outcome ??= 'complete'
+      } catch (error) {
+        outcome = signal?.aborted || error?.name === 'AbortError' ? 'aborted' : 'error'
+        throw error
+      } finally {
+        outcome ??= 'interrupted'
+        finish()
+      }
+    })()
+  }
+  try {
+    const source = next()
+    return typeof source?.then === 'function' ? source.then(observe, failed) : observe(source)
+  } catch (error) {
+    return failed(error)
+  }
+}
+
 function projectTraceData(type, data) {
   switch (type) {
     case 'model.input':
@@ -76,6 +135,16 @@ function projectTraceData(type, data) {
       return pick(data, ['sessionId'])
     case 'world.close_prepared':
       return pick(data, ['executionId', 'hasClerk', 'eventKeys', 'statePaths'])
+    case 'activation.malformed_retry':
+    case 'activation.malformed_retry_exhausted':
+      return pick(data, ['agentId', 'executionId', 'turn', 'step', 'attempt', 'code'])
+    case 'activation.submit_repaired':
+      return pick(data, ['agentId', 'executionId', 'turn', 'step', 'length', 'kind', 'at'])
+    case 'activation.submit_repair_skipped':
+      return pick(data, ['agentId', 'executionId', 'turn', 'step', 'length', 'reason', 'candidates', 'code'])
+    case 'activation.native_completed':
+    case 'activation.native_failed':
+      return pick(data, ['activation', 'seq', 'reason', 'repaired'])
     case 'activation.skipped':
     case 'activation.blocked':
       return pick(data, ['reason', 'dependencies', 'limit', 'depth'])
@@ -92,6 +161,8 @@ function projectTraceData(type, data) {
       return { categories: strings(data.categories) }
     case 'handoff.refs_resolved':
       return pick(data, ['handoffId', 'direction', 'refs'])
+    case 'model.parameter_ignored':
+      return pick(data, ['parameter', 'value', 'provider', 'model'])
     case 'model.retry':
       return pick(data, ['sessionId', 'turn', 'step', 'retry', 'maxRetries', 'delayMs', 'code'])
     case 'context.operation':
@@ -101,6 +172,10 @@ function projectTraceData(type, data) {
       return pick(data, ['id', 'sequence', 'from', 'to', 'body', 'depth', 'reason'])
     case 'model.usage':
       return pick(data, ['provider', 'model', 'requestSequence', 'inputTokens', 'outputTokens', 'totalTokens', 'cacheReadTokens', 'cacheWriteTokens', 'uncachedInputTokens'])
+    case 'model.timing':
+      return pick(data, ['agentId', 'executionId', 'turn', 'step', 'attempt', 'startedAt', 'firstChunkMs',
+        'firstReasoningMs', 'firstTextMs', 'firstToolArgsMs', 'endMs', 'reasoningMs', 'toolArgsMs',
+        'outcome', 'inputTokens', 'outputTokens', 'cacheReadTokens'])
     case 'state.operation':
       return pick(data, ['namespace', 'path', 'operation', 'version', 'before', 'after', 'beforeMissing', 'afterMissing', 'valuesRecorded'])
     case 'draft.created':
@@ -115,11 +190,15 @@ function projectTraceData(type, data) {
       return pick(data, ['status', 'activation', 'bodyCharacters'])
     case 'publication.draft_review_recovered':
       return pick(data, ['sessionId', 'assistantSeq', 'bodyCharacters'])
+    case 'publication.guard':
+      return { action: data.action, hits: (data.hits ?? []).map(hit => pick(hit, ['label', 'quote'])) }
     case 'publication.draft_review_merged':
       return { ...pick(data, ['requestId', 'batchId', 'pass', 'issues']),
         lanes: (data.lanes ?? []).map(lane => pick(lane, ['requestId', 'ref', 'handoffId', 'status'])) }
     case 'publication.ledger_reconciled':
       return { events: (data.events ?? []).map(event => pick(event, ['event', 'from', 'shown'])) }
+    case 'publication.body_released':
+      return pick(data, ['bodyCharacters'])
     case 'publication.delivered':
       return pick(data, ['bodyCharacters', 'sessionId', 'turn'])
     case 'publication.assistant_appended':

@@ -41,7 +41,6 @@ async function restartWith({ phase, staged, stateStatus, receipt, revision, awai
   const ctx = {
     llm: { registerAdapter: () => () => {} },
     agents: { get: () => undefined },
-    agentTeams: { interrupt() {}, listMembers: () => [] },
     eleckoiConversationsApi: {
       async turnCommitStatus() {
         return { outcome: receipt, conversationId, runId, assistantMessageId: 'assistant-1', assistantSeq: 9, active: true }
